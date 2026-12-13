@@ -77,6 +77,12 @@ Generate one clean synthetic vector PDF/SVG export (known `(x, y)` series + erro
 - **MATLAB R2014b–R2023a vs R2023b–R2025a (`gem`)** (`exportgraphics` & `print -dpdf`)
 - **BioRender** (vector PDF export)
 - **Excel 2016 (`Calibri`) vs Excel 365 (`Aptos`)** (including 5% default vs SE error bars)
+- **Open-Renderer Golden Fixtures (Absent Local Runtimes):** 1 synthetic golden vector PDF each from **R `pdf()`** (`Rscript`) and **`pgfplots`/`TikZ`** (`pdflatex`) so those profiles graduate out of `UnverifiedPendingFixture`.
+- **Proprietary PRNG 1,000-Draw Golden Seed Dumps (`.csv`, seeds `0, 1, 42, 123, 12345, 123456789, 2000000`):**
+  - **MATLAB `randn()`** (MT19937 Ziggurat)
+  - **Stata `mt64` `rnormal()`**
+  - **SPSS `RV.NORMAL(0, 1)`**
+- **Optional Runtime Binary (`M1d` Deferred):** Prebuilt Apache-2.0 **`libpdfium.so`** (`github.com/bblanchon/pdfium-binaries`) for activating `ns-pdf-sandbox` fallback & PNG crop rendering.
 
 ---
 
