@@ -4,7 +4,8 @@ An open-source forensic toolkit for auditing scientific literature at scale.
 
 `nomad_science` ingests user-supplied scholarly documents (PDFs, JATS/TEI XML, LaTeX, tables, figures, supplementary spreadsheets, and bibliographic metadata) and runs tiered detectors to surface fabricated or impossible data, statistical inconsistencies, manipulated images and spectra, paper-mill and LLM-slop artifacts, visualization/PRNG anomalies, non-sequitur claims, and methodological failure modes.
 
-> **Status:** Phase 1 (Frumentarii Literature & Tool Acquisition) complete — **102 unique methodology PDFs** (`107` files), **39 bit-exact quarantined reference implementations**, six deep lane reports, and the master cross-lane synthesis are in place. Next: Phase 2 Design Specification (`docs/DESIGN_SPEC.md`) and Phase 3 Adversarial Tribunal prior to writing code.
+> **Published audits & showcase:** **[bonfireofthevanities.org](https://bonfireofthevanities.org)** *(coming soon)*  
+> **Status:** Phase 3 complete — hardened [`docs/DESIGN_SPEC.md`](docs/DESIGN_SPEC.md) (`v1.0`, Slices A & B) survived a 4-judge Adversarial Tribunal (61 findings resolved in [`docs/TRIBUNAL_REVIEW.md`](docs/TRIBUNAL_REVIEW.md)). Next: Phase 4 Implementation Plan (`docs/IMPLEMENTATION_PLAN.md`), JSMNTL build of the 4-crate Rust core, and Gate 0 dogfooding against our own 102 methodology PDFs.
 
 ## Scope & Repository Boundary
 
@@ -36,7 +37,7 @@ Start with the cross-lane synthesis: **[`papers/00_frumentarii_synthesis.md`](pa
 | [`QUARANTINE.md`](QUARANTINE.md) | Manifest of 39 open-source forensic reference implementations stored in gitignored `quarantine/` with pinned commits, licenses, canonical SHA-256 tree hashes, and restore commands. |
 | [`scripts/restore_quarantine.sh`](scripts/restore_quarantine.sh) | Automated host reconstruction and `--verify` tree-hash checker for all 39 quarantined repositories. |
 | [`SHOPPING_LIST.md`](SHOPPING_LIST.md) | Deduplicated paywalled papers, offline domain registries, gated benchmark datasets, and proprietary-software golden specimens for operator acquisition. |
-| [`docs/`](docs/) | Architecture specs, fault taxonomies, and tribunal reviews (Phase 2+). |
+| [`docs/`](docs/) | Hardened Design Spec ([`DESIGN_SPEC.md`](docs/DESIGN_SPEC.md)) and 4-judge Adversarial Tribunal disposition ([`TRIBUNAL_REVIEW.md`](docs/TRIBUNAL_REVIEW.md)). |
 | [`journal/`](journal/) | Chronological action and decision log. |
 
 Empty ignored directories and quarantined reference repositories can be recreated on a fresh clone with:

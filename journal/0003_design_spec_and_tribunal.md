@@ -1,0 +1,20 @@
+# Journal 0003 — Design Specification (`v1.0`) & Four-Judge Adversarial Tribunal
+
+- **Date:** 2026-12-13
+- **Actor:** Coordinator (Neon) + 4 parallel Adversarial Tribunal Judges
+- **Trigger:** Operator approval to link `bonfireofthevanities.org` in `README.md`, draft `docs/DESIGN_SPEC.md`, and run Phase 3 Adversarial Tribunal review targeting Slices A & B (with meta-audit dogfooding over our 102 methodology PDFs in `papers/pdfs/`).
+
+## Concrete Actions
+
+1. Linked [bonfireofthevanities.org](https://bonfireofthevanities.org) in `README.md`.
+2. Drafted initial holistic `docs/DESIGN_SPEC.md` (`v0.1-draft`) unifying all 6 Phase 1 Frumentarii lanes.
+3. Convened a four-judge read-only Adversarial Tribunal attacking `v0.1-draft` from orthogonal hostile angles:
+   - **Judge 1 (Systems, Binary IR, Scale & Blackbird Doctrine):** 18 findings (6 Critical, 7 High, 4 Medium, 1 Low) — caught AGPL-3.0/proprietary license leaks (`MuPDF`, `DocLayout-YOLO`, `DINOv3`, `PLATON`), PDFium single-thread/raw-stream/crash blast radius, zstd overlay/mmap contradictions, missing atomic commit protocol, `DocId(u64)`/`PanelId(u64)`/`FindingId(u64)` collision & determinism bugs, `ReportedNumber` padding UB & missing sub-span byte offsets, `PhantomLint` `bits 0..5` off-by-one omitting `bit 5`, and missing PDF `/FlateDecode` bomb caps.
+   - **Judge 2 (Mathematical, Statistical & PRNG Rigor):** 12 findings (4 Critical, 5 High, 3 Medium) — mathematically proved inverted `df` corners for `t`/`r` and strict interior extrema in both `d1` and `d2` for `F(d1, d2)`; proved `PrngSeedMatcher` (`n >= 8`, `|r| > 0.9999`) failed both look-elsewhere calibration AND rounded-data recall (`0%–3.9%`); proved Carlisle-Stouffer Brown/Kost uncomputability without IPD, ClusterRCT `103×` FPR blowup, and `anova_calc` fixed-$\sigma$ bias; caught Welch non-monotonicity (`10,000×` counterexample), `PORT` Weyl vs SDP dual certificate (`faer`), per-cell `SoftwareAwareToleranceExpander` fraud masking (`1.77×`), `statrs` tail underflow at $p < 10^{-15}$, scientific-notation `reported_dp: u8` failure, and `N=2` Popoviciu rounding FP.
+   - **Judge 3 (Adversarial Evasion, Security & Public-Liability):** 22 findings (9 Critical, 9 High, 4 Medium) — caught public-defamation hazards from publisher Adobe Illustrator copy-editing, `Tr == 3` OCR-sandwich PDFs, scientific Greek (`TNF-α`/`μM`) homoglyph triggers, `et al.`/consortium author-overlap false flags, SPSS `p = 0.000`, `pub_date + 90d` retraction lag, `calcChain.xml` routine Excel edits, Cyclic Voltammetry non-monotone `x`, and `M2` distance/similarity sign inversion; plus OS-sandbox isolation for PDFium, non-`eval` Tier-3 SymPy contract, XSS/Markdown/ANSI escaping, and closed-span `[ref_start, ref_end)` bibliography masking.
+   - **Judge 4 (Pragmatism, Scope-Creep & Blackbird "Is This Bullshit?"):** 9 findings (3 Critical, 4 High, 2 Medium) — caught Slice B starvation (zero PDF table/`TableBinding`/`ReportedNumber`/NHST/ref extractors in Slice A), collapsed 11 crates + 5 storage planes to 4 crates (`ns-core`, `ns-ingest`, `ns-audit`, `ns-cli`) + 1 storage plane (SQLite WAL + per-doc zstd FlatBuffers `.nsdoc`/`.nsoverlay`), cut Slice C/D vaporware into a clean §6 Extension Interface Contract, cut tautological `nomad verify`/`receipt.sha256` receipt theater, split the 250M-work local OpenAlex scope bomb, scoped `FingerprintCatalog` strictly to locally verifiable open renderers, and replaced the bogus `<= 0.1%` Gate 0 claim with Gate 0 (`scripts/dogfood_pdfs.sh`, 0 unexplained FPs) + Gate 1 (`N >= 1,000` stratified CC-BY controls).
+4. Integrated all **61** Tribunal findings into `docs/DESIGN_SPEC.md` (`v1.0`), recorded full per-finding dispositions in `docs/TRIBUNAL_REVIEW.md`, and updated `README.md`.
+
+## Next
+
+Await operator review of `docs/DESIGN_SPEC.md` (`v1.0`) and `docs/TRIBUNAL_REVIEW.md`; upon go-ahead, proceed to `BLACKBIRD.md` Step 4 (draft brutal `docs/IMPLEMENTATION_PLAN.md` + adversarial plan review) before entering Step 5 (JSMNTL implementation of Slices A & B and Gate 0 dogfooding over `papers/pdfs/`).
