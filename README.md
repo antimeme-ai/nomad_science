@@ -2,9 +2,9 @@
 
 An open-source forensic toolkit for auditing scientific literature at scale.
 
-`nomad_science` ingests user-supplied scholarly documents (PDFs, JATS/TEI XML, LaTeX, tables, figures, and bibliographic metadata) and runs tiered detectors to surface fabricated or impossible data, statistical inconsistencies, manipulated images and spectra, paper-mill and LLM-slop artifacts, non-sequitur claims, and methodological failure modes.
+`nomad_science` ingests user-supplied scholarly documents (PDFs, JATS/TEI XML, LaTeX, tables, figures, supplementary spreadsheets, and bibliographic metadata) and runs tiered detectors to surface fabricated or impossible data, statistical inconsistencies, manipulated images and spectra, paper-mill and LLM-slop artifacts, visualization/PRNG anomalies, non-sequitur claims, and methodological failure modes.
 
-> **Status:** Phase 1 (Research & Tool Acquisition). We are surveying active 2024–2026 forensic metascience efforts, acquiring methodology papers and open-source reference implementations, and assembling the cross-lane synthesis before writing the design specification and code.
+> **Status:** Phase 1 (Frumentarii Literature & Tool Acquisition) complete — **102 unique methodology PDFs** (`107` files), **39 bit-exact quarantined reference implementations**, six deep lane reports, and the master cross-lane synthesis are in place. Next: Phase 2 Design Specification (`docs/DESIGN_SPEC.md`) and Phase 3 Adversarial Tribunal prior to writing code.
 
 ## Scope & Repository Boundary
 
@@ -13,13 +13,18 @@ This repository contains **tools, detectors, schemas, tests, and public methodol
 - No target literature corpora, bulk document datasets, or private corpus inventories belong in this repository.
 - Public demonstration fixtures and worked examples will be added explicitly once core detection stages land.
 
-## Planned Detection Surface
+## Research Foundation (Phase 1)
 
-1. **Statistical & Numerical Integrity:** Automated extraction and verification of reported test statistics, sample sizes, means/SDs, binary counts, baseline randomization tables, digit/distribution anomalies, and impossible summary values (GRIM, GRIMMER, SPRITE, DEBIT, statcheck, Carlisle/Bolland baseline checks, and successors).
-2. **Paper-Mill, Citation & Text-Integrity Signals:** Tortured phrases, synthetic/LLM-slop markers, sneaked/hallucinated references, retracted-citation propagation, citation cartels, and hijacked-journal/metadata anomalies.
-3. **Visual, Plot & Domain-Artifact Forensics:** Intra- and inter-document image duplication/splicing (gels, blots, microscopy, flow cytometry, spectra), automated plot-to-data cross-checks, and reagent/sequence/cell-line/structure validation.
-4. **Claim-Evidence & Non-Sequitur Auditing:** Checking whether conclusions follow from reported tables, effect sizes, intervals, and methods; detecting spin, abstract-body contradictions, outcome switching, ML data leakage, and citation misattribution.
-5. **High-Throughput Document Triage Pipeline:** Cascaded deterministic-to-heavyweight extraction (PDF/XML/table/equation/sub-figure segmentation) engineered to filter large document collections with low false-positive rates before invoking expensive models.
+Start with the cross-lane synthesis: **[`papers/00_frumentarii_synthesis.md`](papers/00_frumentarii_synthesis.md)**.
+
+| Lane | Topic | Intermediate Report |
+| :--- | :--- | :--- |
+| **01** | Statistical Forensics & Numerical Integrity (`GRIM`/`GRIMMER`/`DEBIT`/`BRIMMEST`/`CLOSURE`, NHST, INSPECT-SR/Carlisle) | [`papers/frumentarii/01_statistical_forensics.md`](papers/frumentarii/01_statistical_forensics.md) |
+| **02** | Paper Mills, Tortured Phrases, AI-Slop ("Humeslop"), Citation Cartels & Retraction Graphs | [`papers/frumentarii/02_papermills_slop_and_citation_graphs.md`](papers/frumentarii/02_papermills_slop_and_citation_graphs.md) |
+| **03** | Visual, Image, Plot, Spectra & Domain-Artifact Forensics (blots, sub-panels, scale bars, 1D spectra, Seek & Blastn, ICLAC, RRID, checkCIF) | [`papers/frumentarii/03_visual_image_plot_and_domain_forensics.md`](papers/frumentarii/03_visual_image_plot_and_domain_forensics.md) |
+| **04** | Semantic, Logical & Non-Sequitur Auditing (2024–2026 AI audit initiatives, neuro-symbolic math/citation checks, RegCheck, spin, REFORMS) | [`papers/frumentarii/04_semantic_nonsequitur_and_ai_auditing.md`](papers/frumentarii/04_semantic_nonsequitur_and_ai_auditing.md) |
+| **05** | High-Throughput Document Parsing, Extraction & Cascaded Bulk-Triage Pipelines (JATS, PDFium, PhantomLint, TableFormer, compact VLMs, binary IR) | [`papers/frumentarii/05_bulk_parsing_extraction_and_triage_pipelines.md`](papers/frumentarii/05_bulk_parsing_extraction_and_triage_pipelines.md) |
+| **06** | Visualization Library Defaults, PRNG/`rand()` Forensics & Statistical Software Signatures (`B_extract`, palettes, default seeds, `ddof`/rounding/quantiles) | [`papers/frumentarii/06_viz_prng_and_software_defaults_catalog.md`](papers/frumentarii/06_viz_prng_and_software_defaults_catalog.md) |
 
 ## Repository Layout
 
@@ -27,17 +32,19 @@ This repository contains **tools, detectors, schemas, tests, and public methodol
 | --- | --- |
 | [`BLACKBIRD.md`](BLACKBIRD.md) | Symlink to `../BLACKBIRD.md`, the shared workspace working doctrine (outside this repo on standalone checkouts). |
 | [`AGENTS.md`](AGENTS.md) | Repository-specific operating rules, boundaries, and conventions for contributors and coding agents. |
-| [`papers/`](papers/) | Methodology literature syntheses, Frumentarii lane reports (`papers/frumentarii/`), and gitignored reference PDFs (`papers/pdfs/`). |
-| [`QUARANTINE.md`](QUARANTINE.md) | Manifest of open-source forensic reference implementations stored in gitignored `quarantine/` with pinned commits, hashes, and restore commands. |
-| [`SHOPPING_LIST.md`](SHOPPING_LIST.md) | Methodology papers, specs, or resources that could not be fetched automatically. |
-| [`docs/`](docs/) | Architecture specs, fault taxonomies, and design reviews (Phase 2+). |
+| [`papers/`](papers/) | Master synthesis ([`00_frumentarii_synthesis.md`](papers/00_frumentarii_synthesis.md)), Frumentarii lane reports (`papers/frumentarii/`), and gitignored methodology PDFs (`papers/pdfs/`). |
+| [`QUARANTINE.md`](QUARANTINE.md) | Manifest of 39 open-source forensic reference implementations stored in gitignored `quarantine/` with pinned commits, licenses, canonical SHA-256 tree hashes, and restore commands. |
+| [`scripts/restore_quarantine.sh`](scripts/restore_quarantine.sh) | Automated host reconstruction and `--verify` tree-hash checker for all 39 quarantined repositories. |
+| [`SHOPPING_LIST.md`](SHOPPING_LIST.md) | Deduplicated paywalled papers, offline domain registries, gated benchmark datasets, and proprietary-software golden specimens for operator acquisition. |
+| [`docs/`](docs/) | Architecture specs, fault taxonomies, and tribunal reviews (Phase 2+). |
 | [`journal/`](journal/) | Chronological action and decision log. |
-| [`scripts/`](scripts/) | Utility scripts, including quarantine restoration. |
 
-Empty ignored directories can be recreated on a fresh clone with:
+Empty ignored directories and quarantined reference repositories can be recreated on a fresh clone with:
 
 ```sh
 mkdir -p papers/pdfs quarantine context
+bash scripts/restore_quarantine.sh
+bash scripts/restore_quarantine.sh --verify
 ```
 
 ## License

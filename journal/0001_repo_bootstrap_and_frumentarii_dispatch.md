@@ -6,7 +6,7 @@
 
 ## Concrete Actions
 
-1. Initialized git repository in `/home/patrick/projects/nomad_science` and symlinked `BLACKBIRD.md -> ../BLACKBIRD.md`.
+1. Initialized git repository in the repository root and symlinked `BLACKBIRD.md -> ../BLACKBIRD.md`.
 2. Created repository skeleton: `papers/pdfs/`, `papers/frumentarii/`, `quarantine/`, `context/`, `docs/`, `journal/`, `scripts/`.
 3. Authored `.gitignore`, `LICENSE` (MIT, Antimeme AI LLC), `README.md`, `AGENTS.md`, `papers/README.md`, and placeholder `QUARANTINE.md` and `SHOPPING_LIST.md`.
 4. Encoded strict public-repo boundary in `AGENTS.md` and `README.md`: forensic tools, schemas, tests, and public methodology research only; zero references to private/local target corpora.
