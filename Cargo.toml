@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ns-core",
+    "crates/ns-ingest",
+    "crates/ns-audit",
+    "crates/ns-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+repository = "https://github.com/antimeme-ai/nomad_science"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[workspace.dependencies]
+ns-core = { path = "crates/ns-core" }
+ns-ingest = { path = "crates/ns-ingest" }
+ns-audit = { path = "crates/ns-audit" }
+
+blake3 = "1.8"
+bytemuck = { version = "1.25", features = ["derive"] }
+clap = { version = "4.6", features = ["derive"] }
+crc32c = "0.6"
+crossbeam-channel = "0.5"
+daachorse = "5.1"
+faer = "0.24"
+hayro-cmap = "0.1"
+hayro-interpret = "0.10"
+hayro-syntax = "0.10"
+libm = "0.2"
+memmap2 = "0.9"
+num-bigint = "0.5"
+quick-xml = "0.42"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+spec_math = "0.1"
+statrs = "0.19"
+thiserror = "2.0"
+unicode-normalization = "0.1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+zstd = "0.14"

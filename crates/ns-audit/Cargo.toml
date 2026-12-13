@@ -1,0 +1,30 @@
+[package]
+name = "ns-audit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+bytemuck.workspace = true
+daachorse.workspace = true
+faer.workspace = true
+libm.workspace = true
+ns-core.workspace = true
+num-bigint.workspace = true
+quick-xml.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+spec_math.workspace = true
+statrs.workspace = true
+thiserror.workspace = true
+unicode-normalization.workspace = true
+xxhash-rust.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+ns-ingest.workspace = true
+
+[lints]
+workspace = true
