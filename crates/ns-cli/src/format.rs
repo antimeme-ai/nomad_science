@@ -683,3 +683,55 @@ pub fn render_json(report: &ScanReport, public_only: bool) -> Result<String, ser
         .replace('>', "\\u003e")
         .replace('&', "\\u0026"))
 }
+
+/// Serializes any external-boundary value as a single compact HTML-safe RFC-8259 JSON line
+/// (without trailing newline).
+#[allow(dead_code)]
+pub fn html_safe_json_line<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {
+    let raw = serde_json::to_string(value)?;
+    Ok(raw
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026"))
+}
+
+/// Renders one [`FindingDisplay`] as a single compact, strictly sanitized, HTML-safe NDJSON line
+/// (without trailing newline). Returns `Ok(None)` when `public_only` excludes the finding.
+#[allow(dead_code)]
+pub fn render_finding_ndjson_line(
+    item: &FindingDisplay,
+    public_only: bool,
+) -> Result<Option<String>, serde_json::Error> {
+    let f = &item.finding;
+    if public_only && !f.is_public_eligible() {
+        return Ok(None);
+    }
+    let doc_label = if public_only {
+        DocId(f.scope_id).to_hex()
+    } else {
+        sanitize_untrusted_text(&item.doc_label, true)
+    };
+    let jf = JsonFinding {
+        finding_id: format_hex_u128(f.finding_id.0),
+        run_id: f.run_id.0,
+        scope_kind: scope_kind_name(f.scope_kind),
+        doc_id: format_hex_u128(f.scope_id),
+        doc_label,
+        detector_id: f.detector_id.0,
+        detector_name: sanitize_untrusted_text(&item.detector_name, true),
+        epistemic_class: f.epistemic_class as u8,
+        epistemic_class_name: epistemic_class_name(f.epistemic_class),
+        verdict: f.verdict as u8,
+        verdict_name: verdict_name(f.verdict),
+        undecidable_reason: f.undecidable_reason as u16,
+        undecidable_reason_name: undecidable_reason_name(f.undecidable_reason),
+        severity: f.severity,
+        confidence_q16: f.confidence_q16,
+        page_idx: f.page_idx,
+        bbox: f.bbox,
+        byte_start: f.byte_start,
+        byte_end: f.byte_end,
+        summary: sanitize_untrusted_text(&item.summary, true),
+    };
+    html_safe_json_line(&jf).map(Some)
+}

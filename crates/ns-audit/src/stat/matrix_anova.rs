@@ -55,6 +55,8 @@ pub const CORR_FLAG_DISATTENUATED: u32 = 1 << 3;
 pub const CORR_FLAG_META_ANALYTIC: u32 = 1 << 4;
 pub const CORR_FLAG_PARTIAL_OR_SEMIPARTIAL: u32 = 1 << 5;
 pub const CORR_FLAG_NON_SYMMETRIC: u32 = 1 << 6;
+/// Matrix places reliability estimates (e.g., Cronbach's alpha or sqrt(AVE)) on the diagonal instead of 1.0.
+pub const CORR_FLAG_DIAGONAL_RELIABILITY: u32 = 1 << 7;
 
 /// Maximum group count accepted by summary-ANOVA checks (prevents DoS on hostile tables).
 pub const MAX_ANOVA_GROUPS: usize = 64;
@@ -595,6 +597,13 @@ pub fn check_correlation_matrix_port(input: &CorrMatrixInput, cfg: &PortConfig) 
     };
 
     // 1. Structural & estimator suppression gates
+    if (input.flags & CORR_FLAG_DIAGONAL_RELIABILITY) != 0 {
+        return undecidable(
+            UndecidableReason::NonLatticeEstimator,
+            PortOutcome::SuppressedOtherNonPsd,
+            f64::NAN,
+        );
+    }
     if (input.flags & (CORR_FLAG_POLYCHORIC_OR_TETRACHORIC | CORR_FLAG_PAIRWISE_MISSING)) != 0 {
         return undecidable(
             UndecidableReason::NonLatticeEstimator,

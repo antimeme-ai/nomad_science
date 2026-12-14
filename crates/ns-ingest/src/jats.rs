@@ -54,6 +54,8 @@ pub const MAX_TABLE_OCCUPIED: usize = 250_000;
 
 const MAX_SPAN_ATTR: u16 = 256;
 const MAX_COLLECTOR_STACK: usize = 64;
+const MAX_META_AUTHORS: usize = 256;
+const MAX_META_GRANTS: usize = 128;
 
 /// Configuration & security caps for JATS/TEI XML ingestion.
 #[derive(Clone, Debug)]
@@ -97,11 +99,40 @@ pub enum JatsIngestError {
     SlabEncode(#[from] SlabError),
 }
 
+/// Funding/grant record extracted from JATS `<funding-group><award-group>`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JatsGrant {
+    pub funder: String,
+    pub award_id: String,
+}
+
+/// Author record extracted from JATS `<article-meta><contrib-group><contrib contrib-type="author">`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JatsAuthor {
+    pub surname: String,
+    pub given_names: String,
+    pub orcid: String,
+}
+
+/// Structured article-level metadata extracted during the single streaming JATS XML pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JatsArticleMeta {
+    pub pmcid: Option<String>,
+    pub pmid: Option<String>,
+    pub doi: Option<String>,
+    pub title: Option<String>,
+    pub submission_date_yyyymmdd: Option<u32>,
+    pub pub_date_yyyymmdd: Option<u32>,
+    pub authors: Vec<JatsAuthor>,
+    pub grants: Vec<JatsGrant>,
+}
+
 /// Complete JATS/TEI ingestion output containing owned IR, encoded `.t0.nsdoc` bytes, and decoded `BaseSlab`.
 #[derive(Debug)]
 pub struct JatsIngestOutput {
     pub doc_id: DocId,
     pub content_blake3: [u8; 32],
+    pub article_meta: JatsArticleMeta,
     pub slab_input: BaseSlabInput,
     pub slab_bytes: Vec<u8>,
     pub slab: BaseSlab,
@@ -363,6 +394,73 @@ impl ActiveRef {
     }
 }
 
+#[derive(Clone, Debug)]
+struct ActiveMetaDate {
+    is_history: bool,
+    date_type: String,
+    pub_priority: u8,
+    iso_attr: Option<String>,
+    year_buf: String,
+    month_buf: String,
+    day_buf: String,
+    in_year: bool,
+    in_month: bool,
+    in_day: bool,
+}
+
+impl ActiveMetaDate {
+    fn new_history(date_type: String, iso_attr: Option<String>) -> Self {
+        Self {
+            is_history: true,
+            date_type,
+            pub_priority: 0,
+            iso_attr,
+            year_buf: String::new(),
+            month_buf: String::new(),
+            day_buf: String::new(),
+            in_year: false,
+            in_month: false,
+            in_day: false,
+        }
+    }
+
+    fn new_pub(pub_priority: u8, iso_attr: Option<String>) -> Self {
+        Self {
+            is_history: false,
+            date_type: String::new(),
+            pub_priority,
+            iso_attr,
+            year_buf: String::new(),
+            month_buf: String::new(),
+            day_buf: String::new(),
+            in_year: false,
+            in_month: false,
+            in_day: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ActiveMetaAuthor {
+    surname_buf: String,
+    given_names_buf: String,
+    orcid_buf: String,
+    in_surname: bool,
+    in_given_names: bool,
+    in_orcid: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ActiveAwardGroup {
+    funders: Vec<String>,
+    award_ids: Vec<String>,
+    funder_buf: String,
+    award_id_buf: String,
+    in_funding_source: bool,
+    in_institution_id: usize,
+    in_award_id: bool,
+}
+
 struct JatsBuilder {
     text_buf: Vec<u8>,
     blocks: Vec<BlockRec>,
@@ -381,6 +479,22 @@ struct JatsBuilder {
     in_abstract: usize,
     in_ref_list: usize,
     in_title_group: usize,
+    in_article_meta: usize,
+    in_history: usize,
+    in_contrib_group: usize,
+    in_funding_group: usize,
+
+    // Article-level metadata state (single streaming pass)
+    article_meta: JatsArticleMeta,
+    active_article_id_type: Option<String>,
+    article_id_buf: String,
+    active_meta_date: Option<ActiveMetaDate>,
+    received_date_yyyymmdd: Option<u32>,
+    accepted_date_yyyymmdd: Option<u32>,
+    pub_date_best: Option<(u8, u32)>,
+    meta_contrib_depth: usize,
+    active_meta_author: Option<ActiveMetaAuthor>,
+    active_award_group: Option<ActiveAwardGroup>,
 
     // Bounded collector stacks (P2-2: safe under arbitrary nesting)
     active_block: Option<(u8, TextCapture)>,
@@ -409,6 +523,20 @@ impl JatsBuilder {
             in_abstract: 0,
             in_ref_list: 0,
             in_title_group: 0,
+            in_article_meta: 0,
+            in_history: 0,
+            in_contrib_group: 0,
+            in_funding_group: 0,
+            article_meta: JatsArticleMeta::default(),
+            active_article_id_type: None,
+            article_id_buf: String::new(),
+            active_meta_date: None,
+            received_date_yyyymmdd: None,
+            accepted_date_yyyymmdd: None,
+            pub_date_best: None,
+            meta_contrib_depth: 0,
+            active_meta_author: None,
+            active_award_group: None,
             active_block: None,
             table_stack: Vec::new(),
             figure_stack: Vec::new(),
@@ -517,6 +645,40 @@ impl JatsBuilder {
                 r.has_url = true;
             }
             return;
+        }
+        // Inside top-level article metadata collectors?
+        if self.active_article_id_type.is_some() {
+            self.article_id_buf.push_str(s);
+        }
+        if let Some(d) = self.active_meta_date.as_mut() {
+            if d.in_year {
+                d.year_buf.push_str(s);
+            }
+            if d.in_month {
+                d.month_buf.push_str(s);
+            }
+            if d.in_day {
+                d.day_buf.push_str(s);
+            }
+        }
+        if let Some(a) = self.active_meta_author.as_mut() {
+            if a.in_surname {
+                a.surname_buf.push_str(s);
+            }
+            if a.in_given_names {
+                a.given_names_buf.push_str(s);
+            }
+            if a.in_orcid {
+                a.orcid_buf.push_str(s);
+            }
+        }
+        if let Some(ag) = self.active_award_group.as_mut() {
+            if ag.in_funding_source && ag.in_institution_id == 0 {
+                ag.funder_buf.push_str(s);
+            }
+            if ag.in_award_id {
+                ag.award_id_buf.push_str(s);
+            }
         }
         // Inside <table-wrap>?
         if let Some(tw) = self.table_stack.last_mut() {
@@ -1112,6 +1274,124 @@ fn apply_sub_to_capture(cap: &mut TextCapture, inner: &str) {
     }
 }
 
+fn parse_month_token(s: &str) -> Option<u32> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Ok(m) = t.parse::<u32>()
+        && (1..=12).contains(&m)
+    {
+        return Some(m);
+    }
+    let lower = t.to_ascii_lowercase();
+    let prefix = lower.get(..3).unwrap_or(&lower);
+    match prefix {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_day_token(s: &str) -> Option<u32> {
+    let t = s.trim();
+    if let Ok(d) = t.parse::<u32>()
+        && (1..=31).contains(&d)
+    {
+        return Some(d);
+    }
+    None
+}
+
+fn parse_iso_yyyymmdd(s: &str) -> Option<u32> {
+    let mut parts = s.trim().split('-');
+    let y = parts.next()?.parse::<u32>().ok()?;
+    if !(1800..=2100).contains(&y) {
+        return None;
+    }
+    let m = parts
+        .next()
+        .and_then(|p| p.parse::<u32>().ok())
+        .filter(|m| (1..=12).contains(m))
+        .unwrap_or(1);
+    let d = parts
+        .next()
+        .and_then(|p| p.parse::<u32>().ok())
+        .filter(|d| (1..=31).contains(d))
+        .unwrap_or(1);
+    Some(y * 10_000 + m * 100 + d)
+}
+
+fn pack_active_meta_date(d: &ActiveMetaDate) -> Option<u32> {
+    let y = extract_year_4digit(&d.year_buf);
+    if y != 0 {
+        let m = parse_month_token(&d.month_buf).unwrap_or(1);
+        let day = parse_day_token(&d.day_buf).unwrap_or(1);
+        return Some(u32::from(y) * 10_000 + m * 100 + day);
+    }
+    d.iso_attr.as_deref().and_then(parse_iso_yyyymmdd)
+}
+
+fn pub_date_priority(e: &BytesStart<'_>) -> u8 {
+    if let Some(pt) = attr_value_ci(e, "pub-type") {
+        let lc = pt.trim().to_ascii_lowercase();
+        if lc == "epub" || lc == "epub-ppub" {
+            return 3;
+        }
+        if lc == "ppub" {
+            return 2;
+        }
+        if lc == "collection" {
+            return 1;
+        }
+    }
+    if let Some(pf) = attr_value_ci(e, "publication-format") {
+        let lc = pf.trim().to_ascii_lowercase();
+        if lc == "electronic" {
+            return 3;
+        }
+        if lc == "print" {
+            return 2;
+        }
+    }
+    0
+}
+
+fn record_meta_date(b: &mut JatsBuilder, d: ActiveMetaDate) {
+    let Some(packed) = pack_active_meta_date(&d) else {
+        return;
+    };
+    if d.is_history {
+        match d.date_type.as_str() {
+            "received" if b.received_date_yyyymmdd.is_none() => {
+                b.received_date_yyyymmdd = Some(packed);
+            }
+            "accepted" if b.accepted_date_yyyymmdd.is_none() => {
+                b.accepted_date_yyyymmdd = Some(packed);
+            }
+            _ => {}
+        }
+    } else {
+        let should_replace = match b.pub_date_best {
+            None => true,
+            Some((best_prio, _)) => d.pub_priority > best_prio,
+        };
+        if should_replace {
+            b.pub_date_best = Some((d.pub_priority, packed));
+        }
+    }
+}
+
 fn extract_year_4digit(s: &str) -> u16 {
     let bytes = s.as_bytes();
     let mut i = 0usize;
@@ -1202,10 +1482,10 @@ pub fn ingest_jats_bytes(
                     || dt_str.contains('[')
                     || contains_ascii_ci(dt_str, "entity")
                     || contains_ascii_ci(dt_str, "system")
-                    || contains_ascii_ci(dt_str, "public")
                     || contains_ascii_ci(dt_str, "file://")
                     || contains_ascii_ci(dt_str, "http://")
                     || contains_ascii_ci(dt_str, "https://")
+                    || dt_str.contains("://")
                 {
                     return Err(JatsIngestError::UnsafeDtdOrEntity(
                         "<!DOCTYPE declaration rejected".to_owned(),
@@ -1356,9 +1636,15 @@ pub fn ingest_jats_bytes(
     let slab_bytes = encode_base_slab(&slab_input)?;
     let slab = decode_base_slab(&slab_bytes)?;
 
+    builder.article_meta.submission_date_yyyymmdd = builder
+        .received_date_yyyymmdd
+        .or(builder.accepted_date_yyyymmdd);
+    builder.article_meta.pub_date_yyyymmdd = builder.pub_date_best.map(|(_, d)| d);
+
     Ok(JatsIngestOutput {
         doc_id,
         content_blake3,
+        article_meta: builder.article_meta,
         slab_input,
         slab_bytes,
         slab,
@@ -1373,13 +1659,29 @@ fn handle_start_element(
     let local = e.local_name();
     let tag = local.as_ref();
 
-    // Empty self-closing markers inside <ref> or text.
+    // Empty self-closing markers inside <ref>, <history>, <pub-date>, or text.
     if is_empty {
         if tag.eq_ignore_ascii_case("etal")
             && let Some(r) = b.ref_stack.last_mut()
         {
             r.et_al = true;
             r.full_text.push_str(" et al.");
+        } else if b.in_article_meta > 0
+            && !b.is_in_isolated_sub_or_response()
+            && b.ref_stack.is_empty()
+        {
+            if tag == "date" && b.in_history > 0 {
+                let dt = attr_value_ci(e, "date-type")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                let iso = attr_value_ci(e, "iso-8601-date");
+                record_meta_date(b, ActiveMetaDate::new_history(dt, iso));
+            } else if tag == "pub-date" {
+                let prio = pub_date_priority(e);
+                let iso = attr_value_ci(e, "iso-8601-date");
+                record_meta_date(b, ActiveMetaDate::new_pub(prio, iso));
+            }
         }
         return Ok(());
     }
@@ -1392,6 +1694,138 @@ fn handle_start_element(
         "response" => {
             b.flush_active_block();
             b.in_response += 1;
+        }
+        "article-meta" => {
+            b.in_article_meta += 1;
+        }
+        "history" if b.in_article_meta > 0 && !b.is_in_isolated_sub_or_response() => {
+            b.in_history += 1;
+        }
+        "contrib-group" if b.in_article_meta > 0 && !b.is_in_isolated_sub_or_response() => {
+            b.in_contrib_group += 1;
+        }
+        "funding-group" if !b.is_in_isolated_sub_or_response() && b.ref_stack.is_empty() => {
+            b.in_funding_group += 1;
+        }
+        "article-id"
+            if b.in_article_meta > 0
+                && !b.is_in_isolated_sub_or_response()
+                && b.ref_stack.is_empty() =>
+        {
+            let id_type = attr_value_ci(e, "pub-id-type")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(id_type.as_str(), "pmc" | "pmcid" | "pmid" | "doi") {
+                b.active_article_id_type = Some(id_type);
+                b.article_id_buf.clear();
+            }
+        }
+        "pub-date"
+            if b.in_article_meta > 0
+                && !b.is_in_isolated_sub_or_response()
+                && b.ref_stack.is_empty() =>
+        {
+            if b.active_meta_date.is_none() {
+                let prio = pub_date_priority(e);
+                let iso = attr_value_ci(e, "iso-8601-date");
+                b.active_meta_date = Some(ActiveMetaDate::new_pub(prio, iso));
+            }
+        }
+        "date"
+            if b.ref_stack.is_empty()
+                && b.in_article_meta > 0
+                && b.in_history > 0
+                && !b.is_in_isolated_sub_or_response() =>
+        {
+            if b.active_meta_date.is_none() {
+                let dt = attr_value_ci(e, "date-type")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                let iso = attr_value_ci(e, "iso-8601-date");
+                b.active_meta_date = Some(ActiveMetaDate::new_history(dt, iso));
+            }
+        }
+        "year" if b.ref_stack.is_empty() && b.active_meta_date.is_some() => {
+            if let Some(d) = b.active_meta_date.as_mut() {
+                d.in_year = true;
+                d.year_buf.clear();
+            }
+        }
+        "month" if b.ref_stack.is_empty() && b.active_meta_date.is_some() => {
+            if let Some(d) = b.active_meta_date.as_mut() {
+                d.in_month = true;
+                d.month_buf.clear();
+            }
+        }
+        "day" if b.ref_stack.is_empty() && b.active_meta_date.is_some() => {
+            if let Some(d) = b.active_meta_date.as_mut() {
+                d.in_day = true;
+                d.day_buf.clear();
+            }
+        }
+        "contrib"
+            if b.in_article_meta > 0
+                && b.in_contrib_group > 0
+                && !b.is_in_isolated_sub_or_response()
+                && b.ref_stack.is_empty() =>
+        {
+            if b.meta_contrib_depth == 0 {
+                let is_author = attr_value_ci(e, "contrib-type")
+                    .is_none_or(|t| t.trim().eq_ignore_ascii_case("author"));
+                if is_author {
+                    b.active_meta_author = Some(ActiveMetaAuthor::default());
+                }
+            }
+            b.meta_contrib_depth += 1;
+        }
+        "surname" if b.ref_stack.is_empty() && b.active_meta_author.is_some() => {
+            if let Some(a) = b.active_meta_author.as_mut() {
+                a.in_surname = true;
+                a.surname_buf.clear();
+            }
+        }
+        "given-names" if b.ref_stack.is_empty() && b.active_meta_author.is_some() => {
+            if let Some(a) = b.active_meta_author.as_mut() {
+                a.in_given_names = true;
+                a.given_names_buf.clear();
+            }
+        }
+        "contrib-id" if b.ref_stack.is_empty() && b.active_meta_author.is_some() => {
+            if attr_value_ci(e, "contrib-id-type")
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("orcid"))
+                && let Some(a) = b.active_meta_author.as_mut()
+            {
+                a.in_orcid = true;
+                a.orcid_buf.clear();
+            }
+        }
+        "award-group"
+            if b.in_funding_group > 0
+                && !b.is_in_isolated_sub_or_response()
+                && b.ref_stack.is_empty() =>
+        {
+            if b.active_award_group.is_none() {
+                b.active_award_group = Some(ActiveAwardGroup::default());
+            }
+        }
+        "funding-source" if b.active_award_group.is_some() => {
+            if let Some(ag) = b.active_award_group.as_mut() {
+                ag.in_funding_source = true;
+                ag.funder_buf.clear();
+            }
+        }
+        "institution-id" if b.active_award_group.is_some() => {
+            if let Some(ag) = b.active_award_group.as_mut() {
+                ag.in_institution_id += 1;
+            }
+        }
+        "award-id" if b.active_award_group.is_some() => {
+            if let Some(ag) = b.active_award_group.as_mut() {
+                ag.in_award_id = true;
+                ag.award_id_buf.clear();
+            }
         }
         "abstract" => {
             b.flush_active_block();
@@ -1694,6 +2128,18 @@ fn handle_end_element(b: &mut JatsBuilder, tag: &str) {
             b.finish_figure();
         }
         "article-title" | "title" | "head" | "p" => {
+            if tag == "article-title"
+                && b.in_title_group > 0
+                && !b.is_in_isolated_sub_or_response()
+                && b.ref_stack.is_empty()
+                && b.article_meta.title.is_none()
+                && let Some((_, ref cap)) = b.active_block
+            {
+                let cleaned = normalize_inline_ws(&cap.buf);
+                if !cleaned.is_empty() {
+                    b.article_meta.title = Some(cleaned);
+                }
+            }
             if let Some(tw) = b.table_stack.last_mut() {
                 // P2-10: Clear `in_caption` on `</head>` or on `</title>` when not inside explicit `<caption>`.
                 if tag == "head" || (tag == "title" && !tw.in_explicit_caption) {
@@ -1703,6 +2149,134 @@ fn handle_end_element(b: &mut JatsBuilder, tag: &str) {
                 b.flush_active_block();
             }
         }
+        "article-id" => {
+            if let Some(kind) = b.active_article_id_type.take() {
+                let val = normalize_inline_ws(&b.article_id_buf);
+                if !val.is_empty() {
+                    match kind.as_str() {
+                        "pmc" | "pmcid" if b.article_meta.pmcid.is_none() => {
+                            b.article_meta.pmcid = Some(val);
+                        }
+                        "pmid" if b.article_meta.pmid.is_none() => {
+                            b.article_meta.pmid = Some(val);
+                        }
+                        "doi" if b.article_meta.doi.is_none() => {
+                            b.article_meta.doi = Some(val);
+                        }
+                        _ => {}
+                    }
+                }
+                b.article_id_buf.clear();
+            }
+        }
+        "pub-date" => {
+            if let Some(d) = b.active_meta_date.take()
+                && !d.is_history
+            {
+                record_meta_date(b, d);
+            }
+        }
+        "month" => {
+            if let Some(d) = b.active_meta_date.as_mut() {
+                d.in_month = false;
+            }
+        }
+        "day" => {
+            if let Some(d) = b.active_meta_date.as_mut() {
+                d.in_day = false;
+            }
+        }
+        "given-names" => {
+            if let Some(a) = b.active_meta_author.as_mut() {
+                a.in_given_names = false;
+            }
+        }
+        "contrib-id" => {
+            if let Some(a) = b.active_meta_author.as_mut() {
+                a.in_orcid = false;
+            }
+        }
+        "contrib" => {
+            if b.meta_contrib_depth > 0 {
+                b.meta_contrib_depth -= 1;
+                if b.meta_contrib_depth == 0
+                    && let Some(a) = b.active_meta_author.take()
+                {
+                    let surname = normalize_inline_ws(&a.surname_buf);
+                    let given_names = normalize_inline_ws(&a.given_names_buf);
+                    let orcid = normalize_inline_ws(&a.orcid_buf);
+                    if (!surname.is_empty() || !given_names.is_empty())
+                        && b.article_meta.authors.len() < MAX_META_AUTHORS
+                    {
+                        b.article_meta.authors.push(JatsAuthor {
+                            surname,
+                            given_names,
+                            orcid,
+                        });
+                    }
+                }
+            }
+        }
+        "institution-id" => {
+            if let Some(ag) = b.active_award_group.as_mut() {
+                ag.in_institution_id = ag.in_institution_id.saturating_sub(1);
+            }
+        }
+        "funding-source" => {
+            if let Some(ag) = b.active_award_group.as_mut() {
+                ag.in_funding_source = false;
+                let funder = normalize_inline_ws(&ag.funder_buf);
+                if !funder.is_empty() {
+                    ag.funders.push(funder);
+                }
+                ag.funder_buf.clear();
+            }
+        }
+        "award-id" => {
+            if let Some(ag) = b.active_award_group.as_mut() {
+                ag.in_award_id = false;
+                let award_id = normalize_inline_ws(&ag.award_id_buf);
+                if !award_id.is_empty() {
+                    ag.award_ids.push(award_id);
+                }
+                ag.award_id_buf.clear();
+            }
+        }
+        "award-group" => {
+            if let Some(ag) = b.active_award_group.take() {
+                let funder = ag.funders.join("; ");
+                if ag.award_ids.is_empty() {
+                    if !funder.is_empty() && b.article_meta.grants.len() < MAX_META_GRANTS {
+                        b.article_meta.grants.push(JatsGrant {
+                            funder,
+                            award_id: String::new(),
+                        });
+                    }
+                } else {
+                    for award_id in ag.award_ids {
+                        if b.article_meta.grants.len() >= MAX_META_GRANTS {
+                            break;
+                        }
+                        b.article_meta.grants.push(JatsGrant {
+                            funder: funder.clone(),
+                            award_id,
+                        });
+                    }
+                }
+            }
+        }
+        "funding-group" => {
+            b.in_funding_group = b.in_funding_group.saturating_sub(1);
+        }
+        "contrib-group" => {
+            b.in_contrib_group = b.in_contrib_group.saturating_sub(1);
+        }
+        "history" => {
+            b.in_history = b.in_history.saturating_sub(1);
+        }
+        "article-meta" => {
+            b.in_article_meta = b.in_article_meta.saturating_sub(1);
+        }
         "surname" => {
             if let Some(r) = b.ref_stack.last_mut() {
                 r.in_surname = false;
@@ -1711,6 +2285,8 @@ fn handle_end_element(b: &mut JatsBuilder, tag: &str) {
                     r.surnames.push(s);
                 }
                 r.full_text.push(' ');
+            } else if let Some(a) = b.active_meta_author.as_mut() {
+                a.in_surname = false;
             }
         }
         "year" | "date" => {
@@ -1721,6 +2297,15 @@ fn handle_end_element(b: &mut JatsBuilder, tag: &str) {
                     r.year = y;
                 }
                 r.full_text.push(' ');
+            } else if tag == "year" {
+                if let Some(d) = b.active_meta_date.as_mut() {
+                    d.in_year = false;
+                }
+            } else if tag == "date"
+                && let Some(d) = b.active_meta_date.take()
+                && d.is_history
+            {
+                record_meta_date(b, d);
             }
         }
         "pub-id" | "idno" => {

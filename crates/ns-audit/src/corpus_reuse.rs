@@ -14,19 +14,22 @@
 //! binary witnesses (zero internal JSON models, zero string primary keys).
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 
 use ns_core::ids::{AnchorKind, DetectorId, DocId, FindingId, RunId, ScopeKind};
 use ns_core::number::SourceChannel;
 use ns_core::verdict::{EpistemicClass, FindingRecord, UndecidableReason, VerdictKind};
+use thiserror::Error;
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::raster::keypoints::desc_dist_sq;
 use crate::raster::{
-    DETECTOR_RASTER_PANEL_DUPLICATION, RansacConfig, RasterKeypointBank, RasterPanelSignature,
-    match_keypoint_banks_crowd_ratio, match_panel_pair,
+    DETECTOR_RASTER_PANEL_DUPLICATION, RansacConfig, RasterKeypoint, RasterKeypointBank,
+    RasterPanelSignature, match_keypoint_banks_crowd_ratio, match_panel_pair,
 };
 use crate::vector::reuse_and_charts::{
-    VectorCurveSignature, VectorScatterSignature, match_curve_pair, match_scatter_pair,
+    CURVE_RESAMPLE_POINTS, VectorCurveSignature, VectorScatterSignature, match_curve_pair,
+    match_scatter_pair,
 };
 use crate::vector::{DETECTOR_VECTOR_CURVE_REUSE, DETECTOR_VECTOR_SCATTER_REUSE};
 
@@ -41,14 +44,20 @@ const TABLE_AFFINE_MIN_PEARSON_R: f64 = 0.9999;
 const TABLE_AFFINE_MAX_NORM_RESID: f64 = 1e-3;
 
 const EXACT_XOBJ_MAX_DOCS: usize = 12;
-const KEYPOINT_VISUAL_WORD_MAX_DOCS: usize = 40;
-const KEYPOINT_MIN_WORD_COLLISIONS: u16 = 6;
+const PAGE0_MASTHEAD_MIN_HEIGHT: f32 = 90.0;
+const PAGE0_MASTHEAD_MAX_ASPECT: f32 = 3.5;
+const PAGE0_MASTHEAD_MIN_DOCS: usize = 4;
+
+const KEYPOINT_VISUAL_WORD_MAX_DOCS_PHOTO: usize = 40;
+const KEYPOINT_VISUAL_WORD_MAX_DOCS_PLOT: usize = 16;
+const KEYPOINT_MIN_WORD_COLLISIONS_PHOTO: u16 = 6;
+const KEYPOINT_MIN_WORD_COLLISIONS_PLOT: u16 = 10;
 const KEYPOINT_BG_POOL_CAP: usize = 256;
 const KEYPOINT_BG_CROWD_K: usize = 16;
 const KEYPOINT_PHOTO_MIN_INLIERS: usize = 8;
 const KEYPOINT_PHOTO_MIN_SPREAD_PX: f32 = 32.0;
 const KEYPOINT_PHOTO_RATIO: f32 = 0.78;
-const KEYPOINT_PLOT_MIN_INLIERS: usize = 12;
+const KEYPOINT_PLOT_MIN_INLIERS: usize = 22;
 const KEYPOINT_PLOT_RATIO: f32 = 0.80;
 
 const TITLE_SHINGLE_MAX_WORDS: usize = 200;
@@ -930,14 +939,67 @@ fn emit_cross_panel_finding(
     false
 }
 
+fn quantize_page0_geom(bbox: [f32; 4]) -> (i32, i32, i32, i32) {
+    let x0 = bbox[0].min(bbox[2]);
+    let y0 = bbox[1].min(bbox[3]);
+    let w = (bbox[2] - bbox[0]).abs();
+    let h = (bbox[3] - bbox[1]).abs();
+    (
+        (x0 / 8.0).round() as i32,
+        (y0 / 8.0).round() as i32,
+        (w / 8.0).round() as i32,
+        (h / 8.0).round() as i32,
+    )
+}
+
+fn is_page0_masthead_panel(
+    sig: &RasterPanelSignature,
+    page0_recurring_xobjs: &HashSet<[u8; 32]>,
+    page0_recurring_geoms: &HashSet<(i32, i32, i32, i32)>,
+) -> bool {
+    if sig.page_idx != 0 {
+        return false;
+    }
+    let w = (sig.bbox[2] - sig.bbox[0]).abs();
+    let h = (sig.bbox[3] - sig.bbox[1]).abs();
+    if !w.is_finite() || !h.is_finite() || h < PAGE0_MASTHEAD_MIN_HEIGHT {
+        return true;
+    }
+    let aspect = if w > 1e-3 && h > 1e-3 {
+        (w / h).max(h / w)
+    } else {
+        f32::INFINITY
+    };
+    if aspect > PAGE0_MASTHEAD_MAX_ASPECT {
+        return true;
+    }
+    if sig.xobj_blake3 != [0u8; 32] && page0_recurring_xobjs.contains(&sig.xobj_blake3) {
+        return true;
+    }
+    page0_recurring_geoms.contains(&quantize_page0_geom(sig.bbox))
+}
+
+fn is_page0_masthead_pair(
+    sig_a: &RasterPanelSignature,
+    sig_b: &RasterPanelSignature,
+    page0_recurring_xobjs: &HashSet<[u8; 32]>,
+    page0_recurring_geoms: &HashSet<(i32, i32, i32, i32)>,
+) -> bool {
+    sig_a.page_idx == 0
+        && sig_b.page_idx == 0
+        && (is_page0_masthead_panel(sig_a, page0_recurring_xobjs, page0_recurring_geoms)
+            || is_page0_masthead_panel(sig_b, page0_recurring_xobjs, page0_recurring_geoms))
+}
+
 fn run_cross_panel_matcher(
     ordered: &[&DocReuseEntry],
     cfg: &CorpusReuseConfig,
     sink: &mut FindingSink,
 ) -> (u32, HashSet<(usize, u32, usize, u32)>) {
-    // Track exact XObject hashes first to drop ubiquitous publisher logos / CC badges (> 12 docs)
-    // from BOTH exact matching AND pHash LSH.
+    // Track exact XObject hashes and page-0 masthead recurrence across distinct docs.
     let mut xobj_buckets: HashMap<[u8; 32], Vec<(usize, usize)>> = HashMap::new();
+    let mut page0_xobj_docs: HashMap<[u8; 32], HashSet<DocId>> = HashMap::new();
+    let mut page0_geom_docs: HashMap<(i32, i32, i32, i32), HashSet<DocId>> = HashMap::new();
     for (pos, entry) in ordered.iter().enumerate() {
         for (sig_idx, sig) in entry.panel_signatures.iter().enumerate() {
             if sig.xobj_blake3 != [0u8; 32] {
@@ -945,9 +1007,30 @@ fn run_cross_panel_matcher(
                     .entry(sig.xobj_blake3)
                     .or_default()
                     .push((pos, sig_idx));
+                if sig.page_idx == 0 {
+                    page0_xobj_docs
+                        .entry(sig.xobj_blake3)
+                        .or_default()
+                        .insert(entry.doc_id);
+                }
+            }
+            if sig.page_idx == 0 {
+                page0_geom_docs
+                    .entry(quantize_page0_geom(sig.bbox))
+                    .or_default()
+                    .insert(entry.doc_id);
             }
         }
     }
+
+    let page0_recurring_xobjs: HashSet<[u8; 32]> = page0_xobj_docs
+        .into_iter()
+        .filter_map(|(k, docs)| (docs.len() >= PAGE0_MASTHEAD_MIN_DOCS).then_some(k))
+        .collect();
+    let page0_recurring_geoms: HashSet<(i32, i32, i32, i32)> = page0_geom_docs
+        .into_iter()
+        .filter_map(|(k, docs)| (docs.len() >= PAGE0_MASTHEAD_MIN_DOCS).then_some(k))
+        .collect();
 
     let mut xobj_keys: Vec<[u8; 32]> = xobj_buckets.keys().copied().collect();
     xobj_keys.sort_unstable();
@@ -995,12 +1078,20 @@ fn run_cross_panel_matcher(
                 ) {
                     continue;
                 }
+                let sig_a = &ordered[pa].panel_signatures[sa];
+                let sig_b = &ordered[pb].panel_signatures[sb];
+                if is_page0_masthead_pair(
+                    sig_a,
+                    sig_b,
+                    &page0_recurring_xobjs,
+                    &page0_recurring_geoms,
+                ) {
+                    continue;
+                }
                 if !exact_seen_figs.insert((pa, fa, pb, fb)) {
                     continue;
                 }
                 pairs_checked += 1;
-                let sig_a = &ordered[pa].panel_signatures[sa];
-                let sig_b = &ordered[pb].panel_signatures[sb];
                 let (tcode, raw_ncc, hp_ncc) = match match_panel_pair(sig_a, sig_b) {
                     Some(m) => (m.transform_code, m.raw_ncc, m.hp_ncc),
                     None => (0u8, 1.0f32, 1.0f32),
@@ -1094,6 +1185,14 @@ fn run_cross_panel_matcher(
         let eb = ordered[pb];
         let sig_a = &ea.panel_signatures[sa];
         let sig_b = &eb.panel_signatures[sb];
+        if is_page0_masthead_pair(
+            sig_a,
+            sig_b,
+            &page0_recurring_xobjs,
+            &page0_recurring_geoms,
+        ) {
+            continue;
+        }
         let Some(m) = match_panel_pair(sig_a, sig_b) else {
             continue;
         };
@@ -1271,13 +1370,24 @@ fn run_cross_partial_channel(
     let mut words: Vec<u32> = inv_index.keys().copied().collect();
     words.sort_unstable();
 
+    let max_word_docs = if is_plot_channel {
+        KEYPOINT_VISUAL_WORD_MAX_DOCS_PLOT
+    } else {
+        KEYPOINT_VISUAL_WORD_MAX_DOCS_PHOTO
+    };
+    let min_word_collisions = if is_plot_channel {
+        KEYPOINT_MIN_WORD_COLLISIONS_PLOT
+    } else {
+        KEYPOINT_MIN_WORD_COLLISIONS_PHOTO
+    };
+
     let mut pair_votes: HashMap<(usize, usize, usize, usize), u16> = HashMap::new();
     for w in words {
         let Some(postings) = inv_index.get_mut(&w) else {
             continue;
         };
         postings.sort_unstable();
-        if count_distinct_docs_sorted(postings) > KEYPOINT_VISUAL_WORD_MAX_DOCS {
+        if count_distinct_docs_sorted(postings) > max_word_docs {
             continue;
         }
         for i in 0..postings.len() {
@@ -1295,7 +1405,7 @@ fn run_cross_partial_channel(
     let mut cands: Vec<(u16, usize, usize, usize, usize)> = pair_votes
         .into_iter()
         .filter_map(|((pa, ba, pb, bb), votes)| {
-            if votes < KEYPOINT_MIN_WORD_COLLISIONS {
+            if votes < min_word_collisions {
                 return None;
             }
             if is_same_or_duplicate_paper(ordered[pa], ordered[pb], cfg.preprint_jaccard_threshold)
@@ -1797,4 +1907,800 @@ pub fn audit_corpus_reuse(
         findings,
         pair_doc_ids: aligned_pairs,
     }
+}
+
+// ============================================================================
+// Pure Binary Framed `.nssig` / `.nssig.zst` Signature Shard Codec
+// ============================================================================
+
+/// Magic + version prefix for framed binary corpus signature shards (`NSSG\x00\x01`).
+pub const NSSG_MAGIC: [u8; 6] = *b"NSSG\x00\x01";
+/// Frame flag bit indicating zstd-compressed payload.
+pub const NSSG_FLAG_ZSTD: u16 = 1 << 0;
+/// Maximum records allowed in a single `.nssig` frame.
+pub const MAX_RECORDS_PER_FRAME: usize = 250_000;
+/// Maximum decompressed byte length of a single `.nssig` frame (`256 MiB`).
+pub const MAX_DECOMPRESSED_FRAME_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum compressed payload byte length of a single `.nssig` frame (`256 MiB`).
+pub const MAX_COMPRESSED_FRAME_BYTES: usize = 256 * 1024 * 1024;
+
+const NSSG_HEADER_LEN: usize = 16;
+const MAX_LABEL_BYTES: usize = 65_536;
+const MAX_SHINGLES_PER_DOC: usize = 65_536;
+const MAX_ITEMS_PER_DOC: usize = 65_536;
+const MAX_PATCH_FLOATS: usize = 4_096;
+
+/// One document's reuse signature bundle paired with an external display label carried strictly
+/// in the shard envelope for `nomad reduce` (never used as a primary key).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReuseShardRecord {
+    pub doc_label: String,
+    pub entry: DocReuseEntry,
+}
+
+/// Typed failure returned when encoding or decoding binary `.nssig` / `.nssig.zst` shards.
+#[derive(Debug, Error)]
+pub enum CorpusShardError {
+    #[error("bad NSSG shard magic header")]
+    BadMagic,
+    #[error("unsupported NSSG frame flags: {0:#06x}")]
+    UnsupportedFlags(u16),
+    #[error("NSSG frame payload length {actual} exceeds hard cap {max}")]
+    PayloadTooLarge { actual: usize, max: usize },
+    #[error("NSSG decompressed frame exceeds hard cap of {MAX_DECOMPRESSED_FRAME_BYTES} bytes")]
+    DecompressedCapExceeded,
+    #[error("NSSG frame record count {actual} exceeds hard cap {max}")]
+    TooManyRecords { actual: usize, max: usize },
+    #[error("NSSG CRC32C checksum mismatch: expected {expected:#010x}, actual {actual:#010x}")]
+    ChecksumMismatch { expected: u32, actual: u32 },
+    #[error("truncated or corrupt NSSG binary payload: {0}")]
+    CorruptPayload(&'static str),
+    #[error("invalid UTF-8 in NSSG doc_label: {0}")]
+    InvalidUtf8(#[from] std::str::Utf8Error),
+    #[error("zstd codec error: {0}")]
+    Codec(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+struct BinWriter {
+    buf: Vec<u8>,
+}
+
+impl BinWriter {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(4096),
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    #[inline]
+    fn write_bool(&mut self, v: bool) {
+        self.buf.push(u8::from(v));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_u128(&mut self, v: u128) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_f32(&mut self, v: f32) {
+        self.buf.extend_from_slice(&v.to_bits().to_le_bytes());
+    }
+
+    #[inline]
+    fn write_f64(&mut self, v: f64) {
+        self.buf.extend_from_slice(&v.to_bits().to_le_bytes());
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
+    }
+
+    fn write_len_u32(&mut self, len: usize) -> Result<(), CorpusShardError> {
+        let v = u32::try_from(len)
+            .map_err(|_| CorpusShardError::CorruptPayload("sequence length exceeds u32"))?;
+        self.write_u32(v);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_f32_4(&mut self, a: [f32; 4]) {
+        for v in a {
+            self.write_f32(v);
+        }
+    }
+
+    #[inline]
+    fn write_u32_4(&mut self, a: [u32; 4]) {
+        for v in a {
+            self.write_u32(v);
+        }
+    }
+
+    #[inline]
+    fn write_u64_4(&mut self, a: [u64; 4]) {
+        for v in a {
+            self.write_u64(v);
+        }
+    }
+}
+
+struct BinReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    fn read_slice(&mut self, len: usize) -> Result<&'a [u8], CorpusShardError> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or(CorpusShardError::CorruptPayload("offset overflow"))?;
+        let slice = self
+            .data
+            .get(self.pos..end)
+            .ok_or(CorpusShardError::CorruptPayload("unexpected end of payload"))?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N], CorpusShardError> {
+        let slice = self.read_slice(N)?;
+        let mut out = [0u8; N];
+        out.copy_from_slice(slice);
+        Ok(out)
+    }
+
+    #[inline]
+    fn read_u8(&mut self) -> Result<u8, CorpusShardError> {
+        Ok(self.read_array::<1>()?[0])
+    }
+
+    #[inline]
+    fn read_bool(&mut self) -> Result<bool, CorpusShardError> {
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(CorpusShardError::CorruptPayload("invalid bool byte")),
+        }
+    }
+
+    #[inline]
+    fn read_u16(&mut self) -> Result<u16, CorpusShardError> {
+        Ok(u16::from_le_bytes(self.read_array::<2>()?))
+    }
+
+    #[inline]
+    fn read_u32(&mut self) -> Result<u32, CorpusShardError> {
+        Ok(u32::from_le_bytes(self.read_array::<4>()?))
+    }
+
+    #[inline]
+    fn read_u64(&mut self) -> Result<u64, CorpusShardError> {
+        Ok(u64::from_le_bytes(self.read_array::<8>()?))
+    }
+
+    #[inline]
+    fn read_u128(&mut self) -> Result<u128, CorpusShardError> {
+        Ok(u128::from_le_bytes(self.read_array::<16>()?))
+    }
+
+    #[inline]
+    fn read_f32(&mut self) -> Result<f32, CorpusShardError> {
+        Ok(f32::from_bits(self.read_u32()?))
+    }
+
+    #[inline]
+    fn read_f64(&mut self) -> Result<f64, CorpusShardError> {
+        Ok(f64::from_bits(self.read_u64()?))
+    }
+
+    #[inline]
+    fn read_f32_4(&mut self) -> Result<[f32; 4], CorpusShardError> {
+        Ok([
+            self.read_f32()?,
+            self.read_f32()?,
+            self.read_f32()?,
+            self.read_f32()?,
+        ])
+    }
+
+    #[inline]
+    fn read_u32_4(&mut self) -> Result<[u32; 4], CorpusShardError> {
+        Ok([
+            self.read_u32()?,
+            self.read_u32()?,
+            self.read_u32()?,
+            self.read_u32()?,
+        ])
+    }
+
+    #[inline]
+    fn read_u64_4(&mut self) -> Result<[u64; 4], CorpusShardError> {
+        Ok([
+            self.read_u64()?,
+            self.read_u64()?,
+            self.read_u64()?,
+            self.read_u64()?,
+        ])
+    }
+
+    fn read_checked_count(
+        &mut self,
+        max_items: usize,
+        min_item_bytes: usize,
+    ) -> Result<usize, CorpusShardError> {
+        let count = self.read_u32()? as usize;
+        if count > max_items {
+            return Err(CorpusShardError::CorruptPayload("sequence count exceeds cap"));
+        }
+        let min_bytes = count
+            .checked_mul(min_item_bytes)
+            .ok_or(CorpusShardError::CorruptPayload("sequence byte-size overflow"))?;
+        if min_bytes > self.remaining() {
+            return Err(CorpusShardError::CorruptPayload(
+                "sequence count exceeds remaining payload bytes",
+            ));
+        }
+        Ok(count)
+    }
+}
+
+fn encode_curve_sig(w: &mut BinWriter, sig: &VectorCurveSignature) {
+    w.write_u128(sig.doc_id.0);
+    w.write_u32(sig.page_idx);
+    w.write_f32_4(sig.panel_bbox);
+    w.write_f32_4(sig.curve_bbox);
+    w.write_u32(sig.vertex_count);
+    w.write_u16(sig.turning_points);
+    for pt in sig.resampled {
+        w.write_f32(pt[0]);
+        w.write_f32(pt[1]);
+    }
+    w.write_u64_4(sig.band_hashes);
+    w.write_bytes(&sig.shape_digest);
+}
+
+fn decode_curve_sig(r: &mut BinReader<'_>) -> Result<VectorCurveSignature, CorpusShardError> {
+    let doc_id = DocId(r.read_u128()?);
+    let page_idx = r.read_u32()?;
+    let panel_bbox = r.read_f32_4()?;
+    let curve_bbox = r.read_f32_4()?;
+    let vertex_count = r.read_u32()?;
+    let turning_points = r.read_u16()?;
+    let mut resampled = [[0.0f32; 2]; CURVE_RESAMPLE_POINTS];
+    for pt in &mut resampled {
+        pt[0] = r.read_f32()?;
+        pt[1] = r.read_f32()?;
+    }
+    let band_hashes = r.read_u64_4()?;
+    let shape_digest = r.read_array::<32>()?;
+    Ok(VectorCurveSignature {
+        doc_id,
+        page_idx,
+        panel_bbox,
+        curve_bbox,
+        vertex_count,
+        turning_points,
+        resampled,
+        band_hashes,
+        shape_digest,
+    })
+}
+
+fn encode_scatter_sig(
+    w: &mut BinWriter,
+    sig: &VectorScatterSignature,
+) -> Result<(), CorpusShardError> {
+    w.write_u128(sig.doc_id.0);
+    w.write_u32(sig.page_idx);
+    w.write_f32_4(sig.panel_bbox);
+    w.write_f32_4(sig.cloud_bbox);
+    w.write_u32(sig.raw_point_count);
+    w.write_f32(sig.pearson_r);
+    w.write_len_u32(sig.points.len())?;
+    for pt in &sig.points {
+        w.write_f32(pt[0]);
+        w.write_f32(pt[1]);
+    }
+    for q in sig.quantile_fp {
+        w.write_u16(q);
+    }
+    Ok(())
+}
+
+fn decode_scatter_sig(r: &mut BinReader<'_>) -> Result<VectorScatterSignature, CorpusShardError> {
+    let doc_id = DocId(r.read_u128()?);
+    let page_idx = r.read_u32()?;
+    let panel_bbox = r.read_f32_4()?;
+    let cloud_bbox = r.read_f32_4()?;
+    let raw_point_count = r.read_u32()?;
+    let pearson_r = r.read_f32()?;
+    let pt_count = r.read_checked_count(MAX_ITEMS_PER_DOC, 8)?;
+    let mut points = Vec::with_capacity(pt_count);
+    for _ in 0..pt_count {
+        points.push([r.read_f32()?, r.read_f32()?]);
+    }
+    let mut quantile_fp = [0u16; 16];
+    for q in &mut quantile_fp {
+        *q = r.read_u16()?;
+    }
+    Ok(VectorScatterSignature {
+        doc_id,
+        page_idx,
+        panel_bbox,
+        cloud_bbox,
+        raw_point_count,
+        pearson_r,
+        points,
+        quantile_fp,
+    })
+}
+
+fn encode_panel_sig(
+    w: &mut BinWriter,
+    sig: &RasterPanelSignature,
+) -> Result<(), CorpusShardError> {
+    w.write_u128(sig.doc_id.0);
+    w.write_u32(sig.fig_id);
+    w.write_u32(sig.page_idx);
+    w.write_f32_4(sig.bbox);
+    w.write_u32_4(sig.panel_rect_px);
+    w.write_bytes(&sig.xobj_blake3);
+    w.write_bool(sig.is_photo_like);
+    w.write_u64_4(sig.phash_views);
+    w.write_len_u32(sig.patch32_norm.len())?;
+    for &v in &sig.patch32_norm {
+        w.write_f32(v);
+    }
+    w.write_len_u32(sig.hp_patch32_norm.len())?;
+    for &v in &sig.hp_patch32_norm {
+        w.write_f32(v);
+    }
+    Ok(())
+}
+
+fn decode_panel_sig(r: &mut BinReader<'_>) -> Result<RasterPanelSignature, CorpusShardError> {
+    let doc_id = DocId(r.read_u128()?);
+    let fig_id = r.read_u32()?;
+    let page_idx = r.read_u32()?;
+    let bbox = r.read_f32_4()?;
+    let panel_rect_px = r.read_u32_4()?;
+    let xobj_blake3 = r.read_array::<32>()?;
+    let is_photo_like = r.read_bool()?;
+    let phash_views = r.read_u64_4()?;
+    let patch_len = r.read_checked_count(MAX_PATCH_FLOATS, 4)?;
+    let mut patch32_norm = Vec::with_capacity(patch_len);
+    for _ in 0..patch_len {
+        patch32_norm.push(r.read_f32()?);
+    }
+    let hp_len = r.read_checked_count(MAX_PATCH_FLOATS, 4)?;
+    let mut hp_patch32_norm = Vec::with_capacity(hp_len);
+    for _ in 0..hp_len {
+        hp_patch32_norm.push(r.read_f32()?);
+    }
+    Ok(RasterPanelSignature {
+        doc_id,
+        fig_id,
+        page_idx,
+        bbox,
+        panel_rect_px,
+        xobj_blake3,
+        is_photo_like,
+        phash_views,
+        patch32_norm,
+        hp_patch32_norm,
+    })
+}
+
+fn encode_keypoint_bank(
+    w: &mut BinWriter,
+    bank: &RasterKeypointBank,
+) -> Result<(), CorpusShardError> {
+    w.write_u128(bank.doc_id.0);
+    w.write_u32(bank.fig_id);
+    w.write_u32(bank.page_idx);
+    w.write_f32_4(bank.bbox);
+    w.write_u32(bank.width);
+    w.write_u32(bank.height);
+    w.write_bool(bank.is_plot_channel);
+    w.write_len_u32(bank.keypoints.len())?;
+    for kp in &bank.keypoints {
+        w.write_f32(kp.x);
+        w.write_f32(kp.y);
+        w.write_f32(kp.scale);
+        w.write_u8(kp.view_mask);
+        for d in kp.desc {
+            w.write_f32(d);
+        }
+    }
+    Ok(())
+}
+
+fn decode_keypoint_bank(r: &mut BinReader<'_>) -> Result<RasterKeypointBank, CorpusShardError> {
+    let doc_id = DocId(r.read_u128()?);
+    let fig_id = r.read_u32()?;
+    let page_idx = r.read_u32()?;
+    let bbox = r.read_f32_4()?;
+    let width = r.read_u32()?;
+    let height = r.read_u32()?;
+    let is_plot_channel = r.read_bool()?;
+    // Each RasterKeypoint is 3*4 + 1 + 64*4 = 269 bytes.
+    let kp_count = r.read_checked_count(MAX_ITEMS_PER_DOC, 269)?;
+    let mut keypoints = Vec::with_capacity(kp_count);
+    for _ in 0..kp_count {
+        let x = r.read_f32()?;
+        let y = r.read_f32()?;
+        let scale = r.read_f32()?;
+        let view_mask = r.read_u8()?;
+        let mut desc = [0.0f32; 64];
+        for d in &mut desc {
+            *d = r.read_f32()?;
+        }
+        keypoints.push(RasterKeypoint {
+            x,
+            y,
+            scale,
+            view_mask,
+            desc,
+        });
+    }
+    Ok(RasterKeypointBank {
+        doc_id,
+        fig_id,
+        page_idx,
+        bbox,
+        width,
+        height,
+        is_plot_channel,
+        keypoints,
+    })
+}
+
+fn encode_table_col_sig(
+    w: &mut BinWriter,
+    col: &TableColumnSignature,
+) -> Result<(), CorpusShardError> {
+    w.write_u128(col.doc_id.0);
+    w.write_u32(col.table_id);
+    w.write_u32(col.page_idx);
+    w.write_u16(col.col_idx);
+    w.write_bytes(&col.exact_digest);
+    w.write_u64(col.shape_key);
+    w.write_len_u32(col.values.len())?;
+    for &v in &col.values {
+        w.write_f64(v);
+    }
+    Ok(())
+}
+
+fn decode_table_col_sig(r: &mut BinReader<'_>) -> Result<TableColumnSignature, CorpusShardError> {
+    let doc_id = DocId(r.read_u128()?);
+    let table_id = r.read_u32()?;
+    let page_idx = r.read_u32()?;
+    let col_idx = r.read_u16()?;
+    let exact_digest = r.read_array::<32>()?;
+    let shape_key = r.read_u64()?;
+    let val_count = r.read_checked_count(MAX_ITEMS_PER_DOC, 8)?;
+    let mut values = Vec::with_capacity(val_count);
+    for _ in 0..val_count {
+        values.push(r.read_f64()?);
+    }
+    Ok(TableColumnSignature {
+        doc_id,
+        table_id,
+        page_idx,
+        col_idx,
+        exact_digest,
+        shape_key,
+        values,
+    })
+}
+
+fn encode_shard_record(w: &mut BinWriter, rec: &ReuseShardRecord) -> Result<(), CorpusShardError> {
+    if rec.doc_label.len() > MAX_LABEL_BYTES {
+        return Err(CorpusShardError::CorruptPayload("doc_label exceeds cap"));
+    }
+    w.write_len_u32(rec.doc_label.len())?;
+    w.write_bytes(rec.doc_label.as_bytes());
+
+    let e = &rec.entry;
+    w.write_u128(e.doc_id.0);
+    w.write_bytes(&e.content_blake3);
+
+    w.write_len_u32(e.title_shingles.len())?;
+    for &s in &e.title_shingles {
+        w.write_u64(s);
+    }
+
+    w.write_len_u32(e.curve_signatures.len())?;
+    for sig in &e.curve_signatures {
+        encode_curve_sig(w, sig);
+    }
+
+    w.write_len_u32(e.scatter_signatures.len())?;
+    for sig in &e.scatter_signatures {
+        encode_scatter_sig(w, sig)?;
+    }
+
+    w.write_len_u32(e.panel_signatures.len())?;
+    for sig in &e.panel_signatures {
+        encode_panel_sig(w, sig)?;
+    }
+
+    w.write_len_u32(e.keypoint_banks.len())?;
+    for bank in &e.keypoint_banks {
+        encode_keypoint_bank(w, bank)?;
+    }
+
+    w.write_len_u32(e.table_columns.len())?;
+    for col in &e.table_columns {
+        encode_table_col_sig(w, col)?;
+    }
+
+    Ok(())
+}
+
+fn decode_shard_record(r: &mut BinReader<'_>) -> Result<ReuseShardRecord, CorpusShardError> {
+    let label_len = r.read_checked_count(MAX_LABEL_BYTES, 1)?;
+    let label_bytes = r.read_slice(label_len)?;
+    let doc_label = std::str::from_utf8(label_bytes)?.to_owned();
+
+    let doc_id = DocId(r.read_u128()?);
+    let content_blake3 = r.read_array::<32>()?;
+
+    let shingle_count = r.read_checked_count(MAX_SHINGLES_PER_DOC, 8)?;
+    let mut title_shingles = Vec::with_capacity(shingle_count);
+    for _ in 0..shingle_count {
+        title_shingles.push(r.read_u64()?);
+    }
+
+    // VectorCurveSignature fixed encoded size: 16+4+16+16+4+2+512+32+32 = 634 bytes.
+    let curve_count = r.read_checked_count(MAX_ITEMS_PER_DOC, 634)?;
+    let mut curve_signatures = Vec::with_capacity(curve_count);
+    for _ in 0..curve_count {
+        curve_signatures.push(decode_curve_sig(r)?);
+    }
+
+    // VectorScatterSignature minimum encoded size (0 points): 16+4+16+16+4+4+4+32 = 96 bytes.
+    let scatter_count = r.read_checked_count(MAX_ITEMS_PER_DOC, 96)?;
+    let mut scatter_signatures = Vec::with_capacity(scatter_count);
+    for _ in 0..scatter_count {
+        scatter_signatures.push(decode_scatter_sig(r)?);
+    }
+
+    // RasterPanelSignature minimum encoded size (empty patches): 16+4+4+16+16+32+1+32+4+4 = 129 bytes.
+    let panel_count = r.read_checked_count(MAX_ITEMS_PER_DOC, 129)?;
+    let mut panel_signatures = Vec::with_capacity(panel_count);
+    for _ in 0..panel_count {
+        panel_signatures.push(decode_panel_sig(r)?);
+    }
+
+    // RasterKeypointBank minimum encoded size (0 keypoints): 16+4+4+16+4+4+1+4 = 53 bytes.
+    let bank_count = r.read_checked_count(MAX_ITEMS_PER_DOC, 53)?;
+    let mut keypoint_banks = Vec::with_capacity(bank_count);
+    for _ in 0..bank_count {
+        keypoint_banks.push(decode_keypoint_bank(r)?);
+    }
+
+    // TableColumnSignature minimum encoded size (0 values): 16+4+4+2+32+8+4 = 70 bytes.
+    let table_count = r.read_checked_count(MAX_ITEMS_PER_DOC, 70)?;
+    let mut table_columns = Vec::with_capacity(table_count);
+    for _ in 0..table_count {
+        table_columns.push(decode_table_col_sig(r)?);
+    }
+
+    Ok(ReuseShardRecord {
+        doc_label,
+        entry: DocReuseEntry {
+            doc_id,
+            content_blake3,
+            title_shingles,
+            curve_signatures,
+            scatter_signatures,
+            panel_signatures,
+            keypoint_banks,
+            table_columns,
+        },
+    })
+}
+
+fn decompress_shard_bounded(compressed: &[u8]) -> Result<Vec<u8>, CorpusShardError> {
+    let decoder = zstd::stream::read::Decoder::new(compressed)
+        .map_err(|e| CorpusShardError::Codec(e.to_string()))?;
+    let mut out = Vec::new();
+    let limit = (MAX_DECOMPRESSED_FRAME_BYTES as u64) + 1;
+    decoder
+        .take(limit)
+        .read_to_end(&mut out)
+        .map_err(|e| CorpusShardError::Codec(e.to_string()))?;
+    if out.len() > MAX_DECOMPRESSED_FRAME_BYTES {
+        return Err(CorpusShardError::DecompressedCapExceeded);
+    }
+    Ok(out)
+}
+
+fn read_frame_header<R: Read>(reader: &mut R) -> Result<Option<[u8; NSSG_HEADER_LEN]>, CorpusShardError> {
+    let mut hdr = [0u8; NSSG_HEADER_LEN];
+    let mut filled = 0usize;
+    while filled < hdr.len() {
+        match reader.read(&mut hdr[filled..]) {
+            Ok(0) => {
+                if filled == 0 {
+                    return Ok(None);
+                }
+                return Err(CorpusShardError::CorruptPayload("truncated frame header"));
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(CorpusShardError::Io(e)),
+        }
+    }
+    Ok(Some(hdr))
+}
+
+/// Encodes a slice of [`ReuseShardRecord`]s into one deterministic, CRC32C-verified,
+/// zstd-compressed binary `.nssig` frame:
+/// `[magic:6][flags:2][payload_len:u32][crc32c:u32][zstd_payload]`.
+///
+/// Multiple frames encoded by this function may be concatenated directly into a single file and
+/// decoded seamlessly via [`decode_reuse_shard_stream`] or [`decode_reuse_shard_zstd`].
+pub fn encode_reuse_shard_zstd(records: &[ReuseShardRecord]) -> Result<Vec<u8>, CorpusShardError> {
+    if records.len() > MAX_RECORDS_PER_FRAME {
+        return Err(CorpusShardError::TooManyRecords {
+            actual: records.len(),
+            max: MAX_RECORDS_PER_FRAME,
+        });
+    }
+
+    let mut w = BinWriter::new();
+    w.write_len_u32(records.len())?;
+    for rec in records {
+        encode_shard_record(&mut w, rec)?;
+        if w.buf.len() > MAX_DECOMPRESSED_FRAME_BYTES {
+            return Err(CorpusShardError::DecompressedCapExceeded);
+        }
+    }
+
+    let compressed =
+        zstd::bulk::compress(&w.buf, 3).map_err(|e| CorpusShardError::Codec(e.to_string()))?;
+    if compressed.len() > MAX_COMPRESSED_FRAME_BYTES {
+        return Err(CorpusShardError::PayloadTooLarge {
+            actual: compressed.len(),
+            max: MAX_COMPRESSED_FRAME_BYTES,
+        });
+    }
+    let payload_len = u32::try_from(compressed.len()).map_err(|_| {
+        CorpusShardError::PayloadTooLarge {
+            actual: compressed.len(),
+            max: MAX_COMPRESSED_FRAME_BYTES,
+        }
+    })?;
+    let crc = crc32c::crc32c(&compressed);
+
+    let mut frame = Vec::with_capacity(NSSG_HEADER_LEN + compressed.len());
+    frame.extend_from_slice(&NSSG_MAGIC);
+    frame.extend_from_slice(&NSSG_FLAG_ZSTD.to_le_bytes());
+    frame.extend_from_slice(&payload_len.to_le_bytes());
+    frame.extend_from_slice(&crc.to_le_bytes());
+    frame.extend_from_slice(&compressed);
+    Ok(frame)
+}
+
+/// Decodes one or more concatenated `.nssig` / `.nssig.zst` binary frames from a byte slice.
+pub fn decode_reuse_shard_zstd(bytes: &[u8]) -> Result<Vec<ReuseShardRecord>, CorpusShardError> {
+    decode_reuse_shard_stream(bytes)
+}
+
+/// Streaming multi-frame decoder for concatenated `.nssig` / `.nssig.zst` frames.
+///
+/// Validates magic header, flags, payload size cap, CRC32C checksum, bounded zstd decompression,
+/// strict record/element caps, and exact frame byte length with zero panics on corrupt input.
+pub fn decode_reuse_shard_stream<R: Read>(
+    mut reader: R,
+) -> Result<Vec<ReuseShardRecord>, CorpusShardError> {
+    let mut out = Vec::new();
+    while let Some(hdr) = read_frame_header(&mut reader)? {
+        if hdr[0..6] != NSSG_MAGIC {
+            return Err(CorpusShardError::BadMagic);
+        }
+        let flags = u16::from_le_bytes([hdr[6], hdr[7]]);
+        if (flags & !NSSG_FLAG_ZSTD) != 0 {
+            return Err(CorpusShardError::UnsupportedFlags(flags));
+        }
+        let payload_len = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+        if payload_len > MAX_COMPRESSED_FRAME_BYTES {
+            return Err(CorpusShardError::PayloadTooLarge {
+                actual: payload_len,
+                max: MAX_COMPRESSED_FRAME_BYTES,
+            });
+        }
+        let expected_crc = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+
+        let mut payload = vec![0u8; payload_len];
+        match reader.read_exact(&mut payload) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Err(CorpusShardError::CorruptPayload("truncated frame payload"));
+            }
+            Err(e) => return Err(CorpusShardError::Io(e)),
+        }
+
+        let actual_crc = crc32c::crc32c(&payload);
+        if actual_crc != expected_crc {
+            return Err(CorpusShardError::ChecksumMismatch {
+                expected: expected_crc,
+                actual: actual_crc,
+            });
+        }
+
+        let raw = if (flags & NSSG_FLAG_ZSTD) != 0 {
+            decompress_shard_bounded(&payload)?
+        } else {
+            if payload.len() > MAX_DECOMPRESSED_FRAME_BYTES {
+                return Err(CorpusShardError::DecompressedCapExceeded);
+            }
+            payload
+        };
+
+        let mut br = BinReader::new(&raw);
+        let rec_count = br.read_u32()? as usize;
+        if rec_count > MAX_RECORDS_PER_FRAME {
+            return Err(CorpusShardError::TooManyRecords {
+                actual: rec_count,
+                max: MAX_RECORDS_PER_FRAME,
+            });
+        }
+        // Minimum encoded size per ReuseShardRecord (empty label & empty vecs): 4+16+32+6*4 = 76 bytes.
+        let min_bytes = rec_count
+            .checked_mul(76)
+            .ok_or(CorpusShardError::CorruptPayload("record count overflow"))?;
+        if min_bytes > br.remaining() {
+            return Err(CorpusShardError::CorruptPayload(
+                "record count exceeds remaining frame bytes",
+            ));
+        }
+        out.reserve(rec_count);
+        for _ in 0..rec_count {
+            out.push(decode_shard_record(&mut br)?);
+        }
+        if br.remaining() != 0 {
+            return Err(CorpusShardError::CorruptPayload(
+                "trailing unconsumed bytes in NSSG frame",
+            ));
+        }
+    }
+    Ok(out)
 }

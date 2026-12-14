@@ -15,8 +15,9 @@ use ns_audit::stat::carlisle::{
 };
 use ns_audit::stat::granularity::GranularityKind;
 use ns_audit::stat::matrix_anova::{
-    AnovaGroupSummary, AnovaMethod, CORR_FLAG_NONE, CORR_FLAG_PAIRWISE_MISSING,
-    CORR_FLAG_POLYCHORIC_OR_TETRACHORIC, CORR_FLAG_SPLIT_TRIANGLE, CorrMatrixInput,
+    AnovaGroupSummary, AnovaMethod, CORR_FLAG_DIAGONAL_RELIABILITY, CORR_FLAG_NONE,
+    CORR_FLAG_PAIRWISE_MISSING, CORR_FLAG_POLYCHORIC_OR_TETRACHORIC, CORR_FLAG_SPLIT_TRIANGLE,
+    CorrMatrixInput,
     DETECTOR_STAT_PORT_CORR_MATRIX, DETECTOR_STAT_SUMMARY_ANOVA, MAX_ANOVA_GROUPS, PortConfig,
     PortOutcome, SdpDualCertificate, SummaryAnovaConfig, SummaryAnovaInput, SummaryAnovaOutcome,
     check_correlation_matrix_port, check_summary_anova, check_summary_anova_equal_var,
@@ -276,6 +277,53 @@ fn port_suppression_gates_polychoric_pairwise_split_triangle_and_nonsymmetric_ze
         UndecidableReason::NonLatticeEstimator
     );
     assert_eq!(v_asym.outcome, PortOutcome::SuppressedNonSymmetric);
+}
+
+#[test]
+fn port_diagonal_reliability_cronbach_alpha_flag_returns_undecidable_zero_fp() {
+    // Even if off-diagonals are impossible or diagonal holds Cronbach's alpha instead of 1.0,
+    // CORR_FLAG_DIAGONAL_RELIABILITY must abstain immediately as Undecidable/NonLatticeEstimator.
+    let alpha_diag = vec![
+        0.84, 0.90, 0.90, //
+        0.90, 0.87, -0.50, //
+        0.90, -0.50, 0.81,
+    ];
+    let in_alpha = CorrMatrixInput::from_f64_uniform_dp(
+        3,
+        alpha_diag,
+        -2,
+        CORR_FLAG_DIAGONAL_RELIABILITY,
+    );
+    let v_alpha = check_correlation_matrix_port(&in_alpha, &PortConfig::default());
+    assert_eq!(v_alpha.verdict, VerdictKind::Undecidable);
+    assert_eq!(v_alpha.epistemic_class, EpistemicClass::AdvisoryReview);
+    assert_eq!(
+        v_alpha.undecidable_reason,
+        UndecidableReason::NonLatticeEstimator
+    );
+    assert_eq!(v_alpha.outcome, PortOutcome::SuppressedOtherNonPsd);
+    assert!(v_alpha.dual_certificate.is_none());
+
+    // Also verify when diagonal was normalized to 1.0 by a parser before passing to PORT
+    let normalized_diag = vec![
+        1.00, 0.90, 0.90, //
+        0.90, 1.00, -0.50, //
+        0.90, -0.50, 1.00,
+    ];
+    let in_norm = CorrMatrixInput::from_f64_uniform_dp(
+        3,
+        normalized_diag,
+        -2,
+        CORR_FLAG_DIAGONAL_RELIABILITY,
+    );
+    let v_norm = check_correlation_matrix_port(&in_norm, &PortConfig::default());
+    assert_eq!(v_norm.verdict, VerdictKind::Undecidable);
+    assert_eq!(v_norm.epistemic_class, EpistemicClass::AdvisoryReview);
+    assert_eq!(
+        v_norm.undecidable_reason,
+        UndecidableReason::NonLatticeEstimator
+    );
+    assert!(v_norm.dual_certificate.is_none());
 }
 
 #[test]

@@ -15,8 +15,8 @@ use ns_core::number::{
 };
 use ns_core::slab::{BaseSlab, DocView, TableCellRec, TableRec, decode_base_slab};
 use ns_ingest::jats::{
-    JatsIngestConfig, JatsIngestError, MAX_TABLE_CELLS, MAX_XML_BYTES, MAX_XML_DEPTH,
-    ingest_jats_bytes,
+    JatsAuthor, JatsGrant, JatsIngestConfig, JatsIngestError, MAX_TABLE_CELLS, MAX_XML_BYTES,
+    MAX_XML_DEPTH, ingest_jats_bytes,
 };
 use ns_ingest::pdf_stream::{PdfIngestConfig, ingest_pdf_bytes};
 use ns_ingest::ref_splitter::{REF_FLAG_HAS_ARXIV, REF_FLAG_HAS_DOI, REF_FLAG_HAS_PMID};
@@ -1499,7 +1499,7 @@ fn regression_p2_1_p2_2_p2_3_p3_3_isolation_nesting_eof_and_doctype_hardening() 
         "expected MalformedXml on truncated XML at EOF, got {err_eof:?}"
     );
 
-    // 4. P3-3: Lowercase `<!doctype`, `PUBLIC` DTD (even if reject_all_doctype=false), and custom `&evil;` in attribute
+    // 4. P3-3: Lowercase `<!doctype`, external-URL/SYSTEM DTD (even if reject_all_doctype=false), and custom `&evil;` in attribute
     let lower_dt = br#"<!doctype html><article><body><p>hi</p></body></article>"#;
     let err_dt = ingest_jats_bytes(lower_dt, &JatsIngestConfig::default()).unwrap_err();
     assert!(
@@ -1508,14 +1508,21 @@ fn regression_p2_1_p2_2_p2_3_p3_3_isolation_nesting_eof_and_doctype_hardening() 
     );
 
     let public_dt = br#"<!DOCTYPE article PUBLIC "-//NLM//DTD JATS v1.2//EN" "jats.dtd"><article><body><p>hi</p></body></article>"#;
+    let err_pub_default = ingest_jats_bytes(public_dt, &JatsIngestConfig::default()).unwrap_err();
+    assert!(
+        matches!(err_pub_default, JatsIngestError::UnsafeDtdOrEntity(_)),
+        "expected UnsafeDtdOrEntity for PUBLIC DTD under default reject_all_doctype=true, got {err_pub_default:?}"
+    );
+
     let cfg_allow_dt = JatsIngestConfig {
         reject_all_doctype: false,
         ..JatsIngestConfig::default()
     };
-    let err_pub = ingest_jats_bytes(public_dt, &cfg_allow_dt).unwrap_err();
+    let public_url_dt = br#"<!DOCTYPE article PUBLIC "-//NLM//DTD JATS v1.2//EN" "http://evil.example/jats.dtd"><article><body><p>hi</p></body></article>"#;
+    let err_pub_url = ingest_jats_bytes(public_url_dt, &cfg_allow_dt).unwrap_err();
     assert!(
-        matches!(err_pub, JatsIngestError::UnsafeDtdOrEntity(_)),
-        "expected UnsafeDtdOrEntity for external PUBLIC DTD, got {err_pub:?}"
+        matches!(err_pub_url, JatsIngestError::UnsafeDtdOrEntity(_)),
+        "expected UnsafeDtdOrEntity for external URL PUBLIC DTD even when reject_all_doctype=false, got {err_pub_url:?}"
     );
 
     let attr_ent = br#"<article><body id="&evil_attr;"><p>hi</p></body></article>"#;
@@ -1546,4 +1553,182 @@ fn regression_p2_1_p2_2_p2_3_p3_3_isolation_nesting_eof_and_doctype_hardening() 
         count_1742, 1,
         "table cell number 17.42 must appear once (cell-scoped), not duplicated as prose"
     );
+}
+
+#[test]
+fn oracle_jats_pmc_article_meta_extraction_and_doctype_hardening() {
+    let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE article PUBLIC "-//NLM//DTD JATS (Z39.96) Journal Archiving and Interchange DTD v1.3 20210610//EN" "JATS-archivearticle1-3.dtd">
+<article article-type="research-article">
+  <front>
+    <article-meta>
+      <article-id pub-id-type="pmid">38123456</article-id>
+      <article-id pub-id-type="pmc">PMC10987654</article-id>
+      <article-id pub-id-type="doi">10.1000/nomad.2024.001</article-id>
+      <title-group>
+        <article-title>Single-Pass Extraction of <italic>In Vivo</italic> R<sup>2</sup> Metrics</article-title>
+      </title-group>
+      <contrib-group>
+        <contrib contrib-type="author">
+          <contrib-id contrib-id-type="orcid">https://orcid.org/0000-0001-2345-6789</contrib-id>
+          <name>
+            <surname>Curie</surname>
+            <given-names>Marie S.</given-names>
+          </name>
+        </contrib>
+        <contrib contrib-type="author">
+          <name>
+            <surname>Noether</surname>
+            <given-names>Emmy</given-names>
+          </name>
+        </contrib>
+        <contrib contrib-type="editor">
+          <name>
+            <surname>HandlingEditor</surname>
+            <given-names>Excluded</given-names>
+          </name>
+        </contrib>
+      </contrib-group>
+      <pub-date pub-type="collection">
+        <year>2024</year>
+      </pub-date>
+      <pub-date pub-type="ppub">
+        <year>2024</year>
+        <month>06</month>
+      </pub-date>
+      <pub-date pub-type="epub">
+        <year>2024</year>
+        <month>04</month>
+        <day>17</day>
+      </pub-date>
+      <history>
+        <date date-type="received">
+          <year>2023</year>
+          <month>11</month>
+          <day>05</day>
+        </date>
+        <date date-type="accepted">
+          <year>2024</year>
+          <month>03</month>
+          <day>19</day>
+        </date>
+      </history>
+      <funding-group>
+        <award-group>
+          <funding-source>
+            <institution-wrap>
+              <institution>National Institutes of Health</institution>
+              <institution-id institution-id-type="FundRef">http://dx.doi.org/10.13039/100000002</institution-id>
+            </institution-wrap>
+          </funding-source>
+          <award-id>R01GM123456</award-id>
+          <award-id>U54CA654321</award-id>
+        </award-group>
+        <award-group>
+          <funding-source>Wellcome Trust</funding-source>
+          <funding-source>MRC</funding-source>
+          <award-id>WT-998877</award-id>
+        </award-group>
+      </funding-group>
+    </article-meta>
+  </front>
+  <body>
+    <p>Main body paragraph with t(24) = 2.50, p = 0.020.</p>
+  </body>
+  <back>
+    <ref-list>
+      <ref id="r1">
+        <element-citation>
+          <article-title>Cited Reference Title Must Not Overwrite</article-title>
+          <pub-id pub-id-type="doi">10.9999/cited.ref</pub-id>
+          <pub-id pub-id-type="pmid">11111111</pub-id>
+        </element-citation>
+      </ref>
+    </ref-list>
+  </back>
+  <sub-article article-type="reviewer-report">
+    <front-stub>
+      <article-meta>
+        <article-id pub-id-type="doi">10.9999/subarticle.doi</article-id>
+      </article-meta>
+    </front-stub>
+    <body><p>Reviewer note.</p></body>
+  </sub-article>
+</article>"#;
+
+    let cfg_pmc = JatsIngestConfig {
+        reject_all_doctype: false,
+        ..JatsIngestConfig::default()
+    };
+    let out = ingest_jats_bytes(xml, &cfg_pmc).expect("standard NLM JATS DOCTYPE must be accepted when reject_all_doctype=false");
+    let meta = &out.article_meta;
+
+    assert_eq!(meta.pmcid.as_deref(), Some("PMC10987654"));
+    assert_eq!(meta.pmid.as_deref(), Some("38123456"));
+    assert_eq!(meta.doi.as_deref(), Some("10.1000/nomad.2024.001"));
+    assert_eq!(
+        meta.title.as_deref(),
+        Some("Single-Pass Extraction of In Vivo R^2 Metrics")
+    );
+    assert_eq!(meta.submission_date_yyyymmdd, Some(2023_1105));
+    assert_eq!(meta.pub_date_yyyymmdd, Some(2024_0417));
+    assert_eq!(
+        meta.authors,
+        vec![
+            JatsAuthor {
+                surname: "Curie".to_owned(),
+                given_names: "Marie S.".to_owned(),
+                orcid: "https://orcid.org/0000-0001-2345-6789".to_owned(),
+            },
+            JatsAuthor {
+                surname: "Noether".to_owned(),
+                given_names: "Emmy".to_owned(),
+                orcid: String::new(),
+            },
+        ]
+    );
+    assert_eq!(
+        meta.grants,
+        vec![
+            JatsGrant {
+                funder: "National Institutes of Health".to_owned(),
+                award_id: "R01GM123456".to_owned(),
+            },
+            JatsGrant {
+                funder: "National Institutes of Health".to_owned(),
+                award_id: "U54CA654321".to_owned(),
+            },
+            JatsGrant {
+                funder: "Wellcome Trust; MRC".to_owned(),
+                award_id: "WT-998877".to_owned(),
+            },
+        ]
+    );
+
+    // Accepted-date fallback when no received date is present, with default month=1 / day=1
+    let xml_fallback = br#"<article><front><article-meta>
+      <pub-date pub-type="collection"><year>2022</year></pub-date>
+      <history><date date-type="accepted"><year>2021</year><month>09</month></date></history>
+    </article-meta></front><body><p>Body.</p></body></article>"#;
+    let out_fb = ingest_jats_bytes(xml_fallback, &cfg_pmc).expect("fallback meta");
+    assert_eq!(out_fb.article_meta.submission_date_yyyymmdd, Some(2021_0901));
+    assert_eq!(out_fb.article_meta.pub_date_yyyymmdd, Some(2022_0101));
+
+    // Hostile DOCTYPE payloads MUST STILL be rejected even with reject_all_doctype = false!
+    let hostile_cases: &[&[u8]] = &[
+        br#"<!DOCTYPE article [ <!ENTITY x "boom"> ]><article><body><p>&x;</p></body></article>"#,
+        br#"<!DOCTYPE article [ <!ELEMENT p (#PCDATA)> ]><article><body><p>hi</p></body></article>"#,
+        br#"<!DOCTYPE article SYSTEM "local.dtd"><article><body><p>hi</p></body></article>"#,
+        br#"<!DOCTYPE article PUBLIC "-//NLM//DTD JATS//EN" "http://evil.invalid/a.dtd"><article><body><p>hi</p></body></article>"#,
+        br#"<!DOCTYPE article PUBLIC "-//NLM//DTD JATS//EN" "https://evil.invalid/a.dtd"><article><body><p>hi</p></body></article>"#,
+        br#"<!DOCTYPE article PUBLIC "-//NLM//DTD JATS//EN" "file:///etc/passwd"><article><body><p>hi</p></body></article>"#,
+        br#"<!DOCTYPE article PUBLIC "-//NLM//DTD JATS//EN" "JATS-archivearticle1-3.dtd"><article><body><p>&custom_ent;</p></body></article>"#,
+    ];
+    for (idx, payload) in hostile_cases.iter().enumerate() {
+        let err = ingest_jats_bytes(payload, &cfg_pmc).unwrap_err();
+        assert!(
+            matches!(err, JatsIngestError::UnsafeDtdOrEntity(_)),
+            "hostile case {idx} must be rejected with UnsafeDtdOrEntity, got {err:?}"
+        );
+    }
 }

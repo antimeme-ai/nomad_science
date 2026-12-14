@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 blake3.workspace = true
 bytemuck.workspace = true
+crc32c.workspace = true
 daachorse.workspace = true
 faer.workspace = true
 libm.workspace = true
@@ -24,6 +25,7 @@ unicode-normalization.workspace = true
 ureq.workspace = true
 xxhash-rust.workspace = true
 zip.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 ns-ingest.workspace = true

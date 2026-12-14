@@ -13,6 +13,8 @@
 //!   escaped Markdown or JSON reports with deterministic ordering.
 
 mod format;
+mod stream;
+mod tar_bundle;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -57,11 +59,11 @@ use ns_audit::stat::exact_int::{ExactDecimalInterval, ExactRoundingMode, JitterP
 use ns_audit::stat::expander::{SoftwareAwareToleranceExpander, TableExpanderConfig};
 use ns_audit::stat::granularity::{GranularityKind, check_sem_cr_ave};
 use ns_audit::stat::matrix_anova::{
-    CORR_FLAG_DISATTENUATED, CORR_FLAG_META_ANALYTIC, CORR_FLAG_NON_SYMMETRIC, CORR_FLAG_NONE,
-    CORR_FLAG_PAIRWISE_MISSING, CORR_FLAG_PARTIAL_OR_SEMIPARTIAL,
-    CORR_FLAG_POLYCHORIC_OR_TETRACHORIC, CORR_FLAG_SPLIT_TRIANGLE, CorrMatrixInput,
-    DETECTOR_STAT_PORT_CORR_MATRIX, DETECTOR_STAT_SUMMARY_ANOVA, PortConfig,
-    check_correlation_matrix_port,
+    CORR_FLAG_DIAGONAL_RELIABILITY, CORR_FLAG_DISATTENUATED, CORR_FLAG_META_ANALYTIC,
+    CORR_FLAG_NON_SYMMETRIC, CORR_FLAG_NONE, CORR_FLAG_PAIRWISE_MISSING,
+    CORR_FLAG_PARTIAL_OR_SEMIPARTIAL, CORR_FLAG_POLYCHORIC_OR_TETRACHORIC,
+    CORR_FLAG_SPLIT_TRIANGLE, CorrMatrixInput, DETECTOR_STAT_PORT_CORR_MATRIX,
+    DETECTOR_STAT_SUMMARY_ANOVA, PortConfig, check_correlation_matrix_port,
 };
 use ns_audit::stat::nhst::{NhstConfig, NhstOutcome, evaluate_nhst_claim_rec};
 use ns_audit::sync::{
@@ -119,6 +121,7 @@ use crate::format::{
     DetectorTelemetry, FindingDisplay, ScanReport, detector_name, render_json, render_markdown,
     undecidable_reason_name,
 };
+use crate::stream::{ReduceArgs, StreamArgs, run_reduce, run_stream};
 
 const TOOL_SEMVER: u32 = 0x0000_0100; // 0.1.0
 const INGEST_ENGINE_VERSION: u32 = 1;
@@ -134,8 +137,8 @@ const INGEST_STATE_FAILED_CORRUPT: u8 = 3;
 const PAGE_ERR_DOC_FAILED: u16 = 1999;
 const MAX_INPUT_FILE_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB hard cap per input file
 
-const DETECTOR_STAT_NHST: DetectorId = DetectorId(400);
-const DETECTOR_STAT_TABLE_EXPANDER: DetectorId = DetectorId(401);
+pub(crate) const DETECTOR_STAT_NHST: DetectorId = DetectorId(400);
+pub(crate) const DETECTOR_STAT_TABLE_EXPANDER: DetectorId = DetectorId(401);
 const DETECTOR_STAT_SEM_CR_AVE: DetectorId = DetectorId(402);
 
 // Compile-time invariants keeping `format::detector_name` locked 1-to-1 with crate constants.
@@ -192,7 +195,7 @@ const _: () = {
 };
 
 #[derive(Debug, Error)]
-enum CliError {
+pub(crate) enum CliError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("catalog error: {0}")]
@@ -230,6 +233,10 @@ enum Commands {
     Ingest(IngestArgs),
     /// Run deterministic forensic auditing pipeline and emit escaped Markdown or JSON report.
     Scan(ScanArgs),
+    /// Stream `.tar.gz`/directory article bundles in constant-memory micro-batches to NDJSON + `.nssig` shards.
+    Stream(StreamArgs),
+    /// Reduce `.nssig` / `.nssig.zst` signature shards across a corpus to emit cross-paper reuse NDJSON.
+    Reduce(ReduceArgs),
 }
 
 #[derive(Debug, Args)]
@@ -308,7 +315,7 @@ struct ScanArgs {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum InputKind {
+pub(crate) enum InputKind {
     Pdf,
     JatsXml,
     Csv,
@@ -389,19 +396,19 @@ struct DocScanOutcome {
     reuse_entry: Option<DocReuseEntry>,
 }
 
-struct SharedScanContext<'a> {
-    run_id: RunId,
-    supplement_of: Option<DocId>,
-    allow_network: bool,
-    no_raster: bool,
-    no_corpus_reuse: bool,
-    lexicon_bundle: Option<&'a LexiconBundle>,
-    ref_registries: &'a RefRegistryBundle,
-    seed_bank: &'a SeedBankIndex,
-    text_cfg: &'a TextAuditConfig,
-    ref_cfg: &'a RefAuditConfig,
-    nhst_cfg: &'a NhstConfig,
-    expander: &'a SoftwareAwareToleranceExpander,
+pub(crate) struct SharedScanContext<'a> {
+    pub(crate) run_id: RunId,
+    pub(crate) supplement_of: Option<DocId>,
+    pub(crate) allow_network: bool,
+    pub(crate) no_raster: bool,
+    pub(crate) no_corpus_reuse: bool,
+    pub(crate) lexicon_bundle: Option<&'a LexiconBundle>,
+    pub(crate) ref_registries: &'a RefRegistryBundle,
+    pub(crate) seed_bank: &'a SeedBankIndex,
+    pub(crate) text_cfg: &'a TextAuditConfig,
+    pub(crate) ref_cfg: &'a RefAuditConfig,
+    pub(crate) nhst_cfg: &'a NhstConfig,
+    pub(crate) expander: &'a SoftwareAwareToleranceExpander,
 }
 
 fn parse_feed_source(raw: &str) -> FeedSource {
@@ -421,7 +428,7 @@ fn parse_doc_id_hex(raw: &str) -> Result<DocId, CliError> {
     Ok(DocId(val))
 }
 
-fn classify_input(path: &Path, bytes: &[u8]) -> InputKind {
+pub(crate) fn classify_input(path: &Path, bytes: &[u8]) -> InputKind {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -456,7 +463,7 @@ fn classify_input(path: &Path, bytes: &[u8]) -> InputKind {
     InputKind::Unsupported
 }
 
-fn is_supported_extension(path: &Path) -> bool {
+pub(crate) fn is_supported_extension(path: &Path) -> bool {
     matches!(
         path.extension()
             .and_then(|e| e.to_str())
@@ -467,7 +474,7 @@ fn is_supported_extension(path: &Path) -> bool {
 }
 
 #[cfg(unix)]
-fn file_identity_key(meta: &fs::Metadata) -> (u64, u64) {
+pub(crate) fn file_identity_key(meta: &fs::Metadata) -> (u64, u64) {
     (meta.dev(), meta.ino())
 }
 
@@ -585,7 +592,7 @@ fn read_bounded_file(path: &Path) -> Result<Option<Vec<u8>>, CliError> {
     Ok(Some(buf))
 }
 
-fn doc_display_label(path: &Path) -> String {
+pub(crate) fn doc_display_label(path: &Path) -> String {
     path.file_name()
         .and_then(|n| n.to_str())
         .map_or_else(|| path.display().to_string(), str::to_owned)
@@ -703,7 +710,7 @@ const fn keypoint_view_name(view: u8) -> &'static str {
     }
 }
 
-fn describe_corpus_finding(f: &FindingRecord, label_a: &str, label_b: &str) -> String {
+pub(crate) fn describe_corpus_finding(f: &FindingRecord, label_a: &str, label_b: &str) -> String {
     let wb = &f.witness_blob;
     if f.detector_id == DETECTOR_VECTOR_CURVE_REUSE
         && wb.starts_with(b"CCRV")
@@ -793,6 +800,10 @@ fn describe_corpus_finding(f: &FindingRecord, label_a: &str, label_b: &str) -> S
 }
 
 fn describe_finding(f: &FindingRecord, slab: &BaseSlab) -> String {
+    describe_finding_with_text(f, slab.text_buf())
+}
+
+pub(crate) fn describe_finding_with_text(f: &FindingRecord, text_buf: &[u8]) -> String {
     if f.verdict == VerdictKind::Undecidable {
         if f.detector_id == DETECTOR_XLSX_ARCHIVE_ERROR
             && let Ok(txt) = std::str::from_utf8(&f.witness_blob)
@@ -1190,9 +1201,9 @@ fn describe_finding(f: &FindingRecord, slab: &BaseSlab) -> String {
     }
 
     let s = f.byte_start as usize;
-    let e = (f.byte_end as usize).min(slab.text_buf().len());
+    let e = (f.byte_end as usize).min(text_buf.len());
     if s < e
-        && let Ok(snippet) = std::str::from_utf8(&slab.text_buf()[s..e])
+        && let Ok(snippet) = std::str::from_utf8(&text_buf[s..e])
     {
         let trimmed = snippet.trim();
         if !trimmed.is_empty() {
@@ -1397,7 +1408,7 @@ fn parse_cold_document(
     }
 }
 
-fn validate_explicit_registry_dir(registry_dir: Option<&Path>) -> Result<(), CliError> {
+pub(crate) fn validate_explicit_registry_dir(registry_dir: Option<&Path>) -> Result<(), CliError> {
     if let Some(dir) = registry_dir {
         let meta = fs::metadata(dir).map_err(|_| {
             CliError::InvalidArg(format!(
@@ -1415,7 +1426,7 @@ fn validate_explicit_registry_dir(registry_dir: Option<&Path>) -> Result<(), Cli
     Ok(())
 }
 
-fn load_lexicon_bundle(registry_dir: Option<&Path>) -> Result<Option<LexiconBundle>, CliError> {
+pub(crate) fn load_lexicon_bundle(registry_dir: Option<&Path>) -> Result<Option<LexiconBundle>, CliError> {
     let Some(dir) = registry_dir else {
         return Ok(None);
     };
@@ -1449,7 +1460,7 @@ fn load_lexicon_bundle(registry_dir: Option<&Path>) -> Result<Option<LexiconBund
     }
 }
 
-fn load_ref_registries(registry_dir: Option<&Path>) -> Result<RefRegistryBundle, CliError> {
+pub(crate) fn load_ref_registries(registry_dir: Option<&Path>) -> Result<RefRegistryBundle, CliError> {
     match registry_dir {
         Some(dir) => RefRegistryBundle::open_dir(dir, false).map_err(|e| {
             CliError::Registry(format!(
@@ -1475,7 +1486,7 @@ fn extract_inline_doi_opt(raw: &str) -> Option<String> {
     }
 }
 
-fn build_online_ref_queries(slab: &BaseSlab) -> Vec<OnlineRefQuery> {
+pub(crate) fn build_online_ref_queries(slab: &BaseSlab) -> Vec<OnlineRefQuery> {
     let text_buf = slab.text_buf();
     let spans = slab.spans();
     let mut out = Vec::with_capacity(slab.refs().len());
@@ -1514,7 +1525,7 @@ fn build_online_ref_queries(slab: &BaseSlab) -> Vec<OnlineRefQuery> {
 /// When `rec.span_id == ABSENT_SPAN_ID` (or out of bounds), derives `byte_start..byte_end`
 /// from `stat_num_id`/`df1_num_id`/`df2_num_id`/`p_num_id` `ReportedNumber` byte offsets
 /// and locates the enclosing `SpanRec` so findings never emit bogus `page=0, bytes=0..0`.
-fn resolve_nhst_claim_location(
+pub(crate) fn resolve_nhst_claim_location(
     rec: &NhstClaimRec,
     spans: &[SpanRec],
     numbers: &[ReportedNumber],
@@ -1625,7 +1636,7 @@ fn cell_text_str<'a>(slab: &'a BaseSlab, cell: &TableCellRec) -> &'a str {
     std::str::from_utf8(&slab.text_buf()[s..e]).unwrap_or("")
 }
 
-fn has_simulation_keywords(text: &str) -> bool {
+pub(crate) fn has_simulation_keywords(text: &str) -> bool {
     let lc = text.to_ascii_lowercase();
     lc.contains("simulation")
         || lc.contains("simulated")
@@ -1638,7 +1649,7 @@ fn has_simulation_keywords(text: &str) -> bool {
         || lc.contains("mock data")
 }
 
-fn table_has_simulation_context(
+pub(crate) fn table_has_simulation_context(
     slab: &BaseSlab,
     table: &TableRec,
     methods_meta: &MethodsMetaRec,
@@ -1743,7 +1754,7 @@ impl SemConstructAccum {
     }
 }
 
-fn table_has_sem_roles(table_cells: &[TableCellRec]) -> bool {
+pub(crate) fn table_has_sem_roles(table_cells: &[TableCellRec]) -> bool {
     let has_loading = table_cells
         .iter()
         .any(|c| c.role_enum == CELL_ROLE_SEM_LOADING);
@@ -1753,7 +1764,7 @@ fn table_has_sem_roles(table_cells: &[TableCellRec]) -> bool {
     has_loading && has_cr_or_ave
 }
 
-fn audit_sem_table(
+pub(crate) fn audit_sem_table(
     doc_id: DocId,
     run_id: RunId,
     table: &TableRec,
@@ -2049,7 +2060,7 @@ fn detect_carlisle_non_randomized_flag(
     }
 }
 
-fn audit_carlisle_table(
+pub(crate) fn audit_carlisle_table(
     doc_id: DocId,
     run_id: RunId,
     table: &TableRec,
@@ -2149,7 +2160,7 @@ fn audit_carlisle_table(
         .ok()
 }
 
-fn audit_terminal_digits_table(
+pub(crate) fn audit_terminal_digits_table(
     doc_id: DocId,
     run_id: RunId,
     table: &TableRec,
@@ -2352,7 +2363,32 @@ fn extract_corr_suppression_flags(text_lc: &str) -> u32 {
     flags
 }
 
-fn audit_port_corr_table(
+fn parse_corr_diag_reliability_val(raw: &str) -> Option<f64> {
+    let t = strip_trailing_stat_markers(raw);
+    let inner = t
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .or_else(|| t.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
+        .unwrap_or(t)
+        .trim();
+    if inner.is_empty() {
+        return None;
+    }
+    let num = parse_reported_number(inner, 0, SourceChannel::TextBuf as u8)?;
+    let v = reported_number_to_f64(&num)?;
+    (v > 0.30 && v < 0.99).then_some(v)
+}
+
+fn has_diagonal_reliability_cue(ctx_lc: &str) -> bool {
+    ctx_lc.contains("diagonally")
+        || (ctx_lc.contains("diagonal")
+            && (ctx_lc.contains("reliability")
+                || ctx_lc.contains("cronbach")
+                || ctx_lc.contains("alpha")
+                || ctx_lc.contains('\u{03b1}')))
+}
+
+pub(crate) fn audit_port_corr_table(
     doc_id: DocId,
     run_id: RunId,
     table: &TableRec,
@@ -2467,13 +2503,26 @@ fn audit_port_corr_table(
         }
     }
 
-    // Validate diagonal cells (`1`, `1.00`, `—`, empty, or `(.85)`).
+    // Validate diagonal cells (`1`, `1.00`, `—`, empty, `(.85)`, or explicit reliability values in (0.30, 0.99)).
+    let mut diag_rel_count = 0usize;
+    let mut unparen_diag_rel_count = 0usize;
     for i in 0..m {
-        if let Some(cell) = raw_grid[i * m + i]
-            && !is_corr_diag_token(cell_text_str(slab, cell))
-        {
-            return None;
+        if let Some(cell) = raw_grid[i * m + i] {
+            let raw = cell_text_str(slab, cell);
+            if parse_corr_diag_reliability_val(raw).is_some() {
+                diag_rel_count += 1;
+                if !is_corr_diag_token(raw) {
+                    unparen_diag_rel_count += 1;
+                }
+                continue;
+            }
+            if !is_corr_diag_token(raw) {
+                return None;
+            }
         }
+    }
+    if unparen_diag_rel_count > 0 && diag_rel_count < 2 {
+        return None;
     }
 
     let mut entries = vec![0.0_f64; m * m];
@@ -2485,6 +2534,9 @@ fn audit_port_corr_table(
 
     let mut flags =
         extract_corr_suppression_flags(&ctx_lc) | extract_corr_suppression_flags(doc_text_lc);
+    if has_diagonal_reliability_cue(&ctx_lc) || diag_rel_count >= 2 {
+        flags |= CORR_FLAG_DIAGONAL_RELIABILITY;
+    }
     let parse_offdiag = |cell: &TableCellRec| -> Option<(f64, f64)> {
         let num = parse_cell_primary_number(slab, cell, cell_numbers)?;
         if num.comparator != Comparator::Exact as u8 || num.precision_exp == UNKNOWN_PRECISION_EXP {
@@ -2553,7 +2605,7 @@ fn audit_port_corr_table(
 // Wave 4 M5: PRNG Column Extraction on PDF / JATS Tables & CSV/TSV/XLSX
 // ============================================================================
 
-fn extract_table_prng_columns(
+pub(crate) fn extract_table_prng_columns(
     table: &TableRec,
     slab: &BaseSlab,
     cell_numbers: &HashMap<u32, Vec<ReportedNumber>>,
@@ -2626,7 +2678,7 @@ fn count_csv_qualifying_columns(bytes: &[u8], delim: u8) -> u64 {
     counts.into_iter().filter(|&c| c >= MIN_COLUMN_LEN).count() as u64
 }
 
-fn extract_table_reuse_columns(
+pub(crate) fn extract_table_reuse_columns(
     doc_id: DocId,
     table: &TableRec,
     slab: &BaseSlab,
@@ -3670,6 +3722,8 @@ fn run() -> Result<(), CliError> {
         Commands::Sync(args) => run_sync(args),
         Commands::Ingest(args) => run_ingest(args),
         Commands::Scan(args) => run_scan(args),
+        Commands::Stream(args) => run_stream(args),
+        Commands::Reduce(args) => run_reduce(args),
     }
 }
 

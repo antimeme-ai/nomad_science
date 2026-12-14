@@ -6,14 +6,18 @@
 //! ubiquitous-boilerplate suppression, preprint-duplicate suppression, and order-independent
 //! determinism.
 
+use std::io::Cursor;
+
 use ns_audit::corpus_reuse::{
-    CorpusReuseConfig, DETECTOR_DATA_TABLE_REUSE, DETECTOR_RASTER_CROSS_PAPER_PARTIAL,
-    DocReuseEntry, audit_corpus_reuse, build_table_column_signature, derive_cluster_id,
-    extract_title_shingles, is_same_or_duplicate_paper,
+    CorpusReuseConfig, CorpusShardError, DETECTOR_DATA_TABLE_REUSE,
+    DETECTOR_RASTER_CROSS_PAPER_PARTIAL, DocReuseEntry, NSSG_MAGIC, ReuseShardRecord,
+    audit_corpus_reuse, build_table_column_signature, decode_reuse_shard_stream,
+    decode_reuse_shard_zstd, derive_cluster_id, encode_reuse_shard_zstd, extract_title_shingles,
+    is_same_or_duplicate_paper,
 };
 use ns_audit::raster::{
-    DETECTOR_RASTER_PANEL_DUPLICATION, RasterAuditConfig, RasterInput, audit_raster_document,
-    build_panel_signature, photo_like_subrect,
+    DETECTOR_RASTER_PANEL_DUPLICATION, RasterAuditConfig, RasterInput, RasterKeypoint,
+    RasterKeypointBank, audit_raster_document, build_panel_signature, photo_like_subrect,
 };
 use ns_audit::vector::reuse_and_charts::{build_curve_signature, build_scatter_signature};
 use ns_audit::vector::{DETECTOR_VECTOR_CURVE_REUSE, DETECTOR_VECTOR_SCATTER_REUSE};
@@ -764,4 +768,331 @@ fn oracle_cross_paper_mirrored_partial_crop_reuse_fires_705() {
     let f = &rep.findings[0];
     assert_eq!(f.detector_id, DETECTOR_RASTER_CROSS_PAPER_PARTIAL);
     assert_eq!(f.witness_blob[29], 1, "expected flipH view_mode == 1");
+}
+
+// ============================================================================
+// 6. Pre-PMC Guard #2: Page-0 Masthead / Publisher Logo Suppression (700)
+// ============================================================================
+
+#[test]
+fn oracle_page0_masthead_logo_suppression_preserves_legitimate_page0_photo_panels() {
+    let cfg = CorpusReuseConfig {
+        run_id: RunId(808),
+        ..CorpusReuseConfig::default()
+    };
+
+    // Case A: Small page-0 badge (64x64, height < 90.0) duplicated on page 0 -> SUPPRESSED
+    let badge = synth_micrograph(64, 64, 9501, 6.0);
+    let mut e_small_a = blank_entry(DocId(7001), "small-p0-a");
+    let mut e_small_b = blank_entry(DocId(7002), "small-p0-b");
+    if let Some(s) = build_panel_signature(
+        DocId(7001),
+        &make_raster_input(1, 0, 64, 64, &badge),
+        [0, 0, 64, 64],
+    ) {
+        e_small_a.panel_signatures.push(s);
+    }
+    if let Some(s) = build_panel_signature(
+        DocId(7002),
+        &make_raster_input(1, 0, 64, 64, &badge),
+        [0, 0, 64, 64],
+    ) {
+        e_small_b.panel_signatures.push(s);
+    }
+    let rep_small = audit_corpus_reuse(&[e_small_a, e_small_b], &cfg);
+    assert_eq!(
+        rep_small.cross_panel_matches, 0,
+        "page-0 badge with height < 90 must be suppressed"
+    );
+
+    // Case B: Wide page-0 masthead banner (360x96, aspect 3.75 > 3.5) -> SUPPRESSED
+    let banner = synth_micrograph(360, 96, 9502, 6.0);
+    let mut e_wide_a = blank_entry(DocId(7011), "wide-p0-a");
+    let mut e_wide_b = blank_entry(DocId(7012), "wide-p0-b");
+    if let Some(s) = build_panel_signature(
+        DocId(7011),
+        &make_raster_input(1, 0, 360, 96, &banner),
+        [0, 0, 360, 96],
+    ) {
+        e_wide_a.panel_signatures.push(s);
+    }
+    if let Some(s) = build_panel_signature(
+        DocId(7012),
+        &make_raster_input(1, 0, 360, 96, &banner),
+        [0, 0, 360, 96],
+    ) {
+        e_wide_b.panel_signatures.push(s);
+    }
+    let rep_wide = audit_corpus_reuse(&[e_wide_a, e_wide_b], &cfg);
+    assert_eq!(
+        rep_wide.cross_panel_matches, 0,
+        "page-0 masthead with aspect > 3.5 must be suppressed"
+    );
+
+    // Case C: 120x120 journal emblem on page 0 recurring across 4 distinct docs
+    // (even with slightly perturbed pixels / distinct xobj_blake3, same quantized bbox) -> SUPPRESSED
+    let emblem = synth_micrograph(120, 120, 9503, 6.0);
+    let mut emblem_entries = Vec::new();
+    for k in 0..4u128 {
+        let mut copy = emblem.clone();
+        // Distinct 1-LSB tweak per doc so xobj_blake3 differs (tests quantized geometry guard)
+        copy[k as usize] = copy[k as usize].wrapping_add(1);
+        let did = DocId(7020 + k);
+        let mut e = blank_entry(did, &format!("emblem-p0-{k}"));
+        if let Some(s) = build_panel_signature(
+            did,
+            &make_raster_input(1, 0, 120, 120, &copy),
+            [0, 0, 120, 120],
+        ) {
+            e.panel_signatures.push(s);
+        }
+        emblem_entries.push(e);
+    }
+    let rep_emblem = audit_corpus_reuse(&emblem_entries, &cfg);
+    assert_eq!(
+        rep_emblem.cross_panel_matches, 0,
+        "page-0 emblem recurring across >= 4 docs must be suppressed"
+    );
+
+    // Case D: Legitimate full-size 120x120 photo panel on page 0 shared by ONLY 2 docs
+    // (height >= 90, aspect <= 3.5, < 4 docs) -> KEPT!
+    let legit = synth_micrograph(120, 120, 9504, 6.0);
+    let mut e_legit_a = blank_entry(DocId(7031), "legit-p0-a");
+    let mut e_legit_b = blank_entry(DocId(7032), "legit-p0-b");
+    if let Some(s) = build_panel_signature(
+        DocId(7031),
+        &make_raster_input(1, 0, 120, 120, &legit),
+        [0, 0, 120, 120],
+    ) {
+        e_legit_a.panel_signatures.push(s);
+    }
+    if let Some(s) = build_panel_signature(
+        DocId(7032),
+        &make_raster_input(1, 0, 120, 120, &legit),
+        [0, 0, 120, 120],
+    ) {
+        e_legit_b.panel_signatures.push(s);
+    }
+    let rep_legit = audit_corpus_reuse(&[e_legit_a, e_legit_b], &cfg);
+    assert_eq!(
+        rep_legit.cross_panel_matches, 1,
+        "legitimate full-size page-0 photo panel (< 4 docs) must still be detected"
+    );
+}
+
+// ============================================================================
+// 7. Pre-PMC Guard #3: Plot-Channel Boilerplate Tightening (705)
+// ============================================================================
+
+fn synth_plot_keypoint_bank(
+    doc_id: DocId,
+    fig_id: u32,
+    n_kps: usize,
+    seed: u64,
+) -> RasterKeypointBank {
+    let mut rng = Lcg::new(seed);
+    let mut keypoints = Vec::with_capacity(n_kps);
+    for i in 0..n_kps {
+        let mut desc = [0.0f32; 64];
+        let mut norm_sq = 0.0f32;
+        for d in &mut desc {
+            let v = rng.next_f32() + 0.05;
+            *d = v;
+            norm_sq += v * v;
+        }
+        let inv = 1.0 / norm_sq.sqrt().max(1e-6);
+        for d in &mut desc {
+            *d *= inv;
+        }
+        let x = 20.0 + ((i % 7) as f32) * 35.0 + rng.next_f32() * 3.0;
+        let y = 20.0 + ((i / 7) as f32) * 35.0 + rng.next_f32() * 3.0;
+        keypoints.push(RasterKeypoint {
+            x,
+            y,
+            scale: 2.0,
+            view_mask: 0,
+            desc,
+        });
+    }
+    RasterKeypointBank {
+        doc_id,
+        fig_id,
+        page_idx: 1,
+        bbox: [20.0, 20.0, 320.0, 260.0],
+        width: 300,
+        height: 240,
+        is_plot_channel: true,
+        keypoints,
+    }
+}
+
+#[test]
+fn oracle_plot_channel_cross_paper_partial_requires_22_inliers_and_10_collisions() {
+    let cfg = CorpusReuseConfig {
+        run_id: RunId(809),
+        ..CorpusReuseConfig::default()
+    };
+
+    // 14 shared plot keypoints (< 22 RANSAC inliers) -> SUPPRESSED under Guard #3
+    let mut e_small_a = blank_entry(DocId(7101), "plot-small-a");
+    let mut e_small_b = blank_entry(DocId(7102), "plot-small-b");
+    e_small_a
+        .keypoint_banks
+        .push(synth_plot_keypoint_bank(DocId(7101), 1, 14, 4242));
+    e_small_b
+        .keypoint_banks
+        .push(synth_plot_keypoint_bank(DocId(7102), 1, 14, 4242));
+    let rep_small = audit_corpus_reuse(&[e_small_a, e_small_b], &cfg);
+    assert_eq!(
+        rep_small.cross_partial_matches, 0,
+        "plot channel with only 14 keypoints (< 22 inliers) must be suppressed"
+    );
+
+    // 28 shared plot keypoints (>= 22 inliers & >= 10 visual word collisions) -> DETECTED!
+    let mut e_big_a = blank_entry(DocId(7111), "plot-big-a");
+    let mut e_big_b = blank_entry(DocId(7112), "plot-big-b");
+    e_big_a
+        .keypoint_banks
+        .push(synth_plot_keypoint_bank(DocId(7111), 1, 28, 8484));
+    e_big_b
+        .keypoint_banks
+        .push(synth_plot_keypoint_bank(DocId(7112), 1, 28, 8484));
+    let rep_big = audit_corpus_reuse(&[e_big_a, e_big_b], &cfg);
+    assert_eq!(
+        rep_big.cross_partial_matches, 1,
+        "genuinely duplicated 28-keypoint plot bank must still fire 705"
+    );
+    assert_eq!(rep_big.findings[0].witness_blob[28], 1, "expected is_plot == 1");
+}
+
+// ============================================================================
+// 8. Pure Binary `.nssig` / `.nssig.zst` Signature Shard Codec Oracles
+// ============================================================================
+
+#[test]
+fn oracle_nssig_binary_shard_roundtrip_multiframe_stream_and_corrupt_crc_rejection()
+-> Result<(), CorpusShardError> {
+    // Build a full record populating EVERY DocReuseEntry signature vector.
+    let doc_a = DocId(9001);
+    let doc_b = DocId(9002);
+    let doc_c = DocId(9003);
+
+    let mut curve_pts = Vec::with_capacity(48);
+    for i in 0..48usize {
+        let t = (i as f32) / 47.0;
+        let x = 50.0 + 180.0 * t;
+        let y = 120.0
+            + 55.0 * libm::sinf(t * 11.0)
+            + 28.0 * libm::cosf(t * 19.0 + 0.6)
+            + 18.0 * libm::sinf(t * 27.0 + 1.1);
+        curve_pts.push([x, y]);
+    }
+    let mut rng = Lcg::new(1337);
+    let mut scatter_pts = Vec::with_capacity(20);
+    for _ in 0..20 {
+        scatter_pts.push([40.0 + rng.next_f32() * 140.0, 50.0 + rng.next_f32() * 120.0]);
+    }
+    let panel_img = synth_micrograph(120, 120, 9601, 6.0);
+    let panel_inp = make_raster_input(7, 2, 120, 120, &panel_img);
+
+    let mut entry_a = blank_entry(doc_a, "shard-doc-a");
+    if let Some(c) = build_curve_signature(doc_a, 1, [10.0, 10.0, 260.0, 260.0], &curve_pts) {
+        entry_a.curve_signatures.push(c);
+    }
+    if let Some(s) = build_scatter_signature(doc_a, 2, [10.0, 10.0, 240.0, 220.0], &scatter_pts) {
+        entry_a.scatter_signatures.push(s);
+    }
+    if let Some(p) = build_panel_signature(doc_a, &panel_inp, [0, 0, 120, 120]) {
+        entry_a.panel_signatures.push(p);
+    }
+    entry_a
+        .keypoint_banks
+        .push(synth_plot_keypoint_bank(doc_a, 9, 16, 5555));
+    if let Some(t) = build_table_column_signature(
+        doc_a,
+        3,
+        4,
+        2,
+        &[14.23, 27.81, 19.04, 33.65, 22.17, 41.92, 16.58, 29.40],
+        &[2u8; 8],
+    ) {
+        entry_a.table_columns.push(t);
+    }
+
+    assert!(!entry_a.curve_signatures.is_empty());
+    assert!(!entry_a.scatter_signatures.is_empty());
+    assert!(!entry_a.panel_signatures.is_empty());
+    assert!(!entry_a.keypoint_banks.is_empty());
+    assert!(!entry_a.table_columns.is_empty());
+
+    let rec_a = ReuseShardRecord {
+        doc_label: "PMC1000001".to_owned(),
+        entry: entry_a,
+    };
+    let rec_b = ReuseShardRecord {
+        doc_label: "PMC1000002".to_owned(),
+        entry: blank_entry(doc_b, "shard-doc-b"),
+    };
+    let rec_c = ReuseShardRecord {
+        doc_label: "PMC1000003".to_owned(),
+        entry: blank_entry(doc_c, "shard-doc-c"),
+    };
+
+    // 1. Single-frame deterministic binary + zstd round-trip
+    let frame1 = encode_reuse_shard_zstd(std::slice::from_ref(&rec_a))?;
+    assert!(frame1.starts_with(&NSSG_MAGIC));
+    let decoded1 = decode_reuse_shard_zstd(&frame1)?;
+    assert_eq!(decoded1, vec![rec_a.clone()]);
+
+    // 2. Multi-frame streaming concatenation (micro-batch append pattern)
+    let frame2 = encode_reuse_shard_zstd(std::slice::from_ref(&rec_b))?;
+    let frame3 = encode_reuse_shard_zstd(std::slice::from_ref(&rec_c))?;
+    let mut multi = Vec::with_capacity(frame1.len() + frame2.len() + frame3.len());
+    multi.extend_from_slice(&frame1);
+    multi.extend_from_slice(&frame2);
+    multi.extend_from_slice(&frame3);
+
+    let decoded_stream = decode_reuse_shard_stream(Cursor::new(&multi))?;
+    assert_eq!(decoded_stream, vec![rec_a.clone(), rec_b, rec_c]);
+    assert_eq!(decode_reuse_shard_zstd(&multi)?, decoded_stream);
+
+    // 3. Empty stream -> Ok(empty)
+    assert!(decode_reuse_shard_stream(Cursor::new(&[][..]))?.is_empty());
+
+    // 4. Corrupted payload bit -> ChecksumMismatch
+    let mut bad_crc = frame1.clone();
+    let last_idx = bad_crc.len() - 1;
+    bad_crc[last_idx] ^= 0x01;
+    assert!(matches!(
+        decode_reuse_shard_zstd(&bad_crc),
+        Err(CorpusShardError::ChecksumMismatch { .. })
+    ));
+
+    // 5. Bad magic -> BadMagic
+    let mut bad_magic = frame1.clone();
+    bad_magic[0] = b'X';
+    assert!(matches!(
+        decode_reuse_shard_zstd(&bad_magic),
+        Err(CorpusShardError::BadMagic)
+    ));
+
+    // 6. Unsupported flags -> UnsupportedFlags
+    let mut bad_flags = frame1.clone();
+    bad_flags[7] = 0x80;
+    assert!(matches!(
+        decode_reuse_shard_zstd(&bad_flags),
+        Err(CorpusShardError::UnsupportedFlags(_))
+    ));
+
+    // 7. Truncated header and truncated payload -> CorruptPayload (zero panics)
+    assert!(matches!(
+        decode_reuse_shard_zstd(&frame1[..8]),
+        Err(CorpusShardError::CorruptPayload(_))
+    ));
+    assert!(matches!(
+        decode_reuse_shard_zstd(&frame1[..frame1.len() - 3]),
+        Err(CorpusShardError::CorruptPayload(_))
+    ));
+
+    Ok(())
 }
