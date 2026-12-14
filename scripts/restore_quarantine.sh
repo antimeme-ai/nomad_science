@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Reconstruct or verify all 39 quarantined reference implementations recorded in QUARANTINE.md.
+# Reconstruct or verify all 40 quarantined reference implementations recorded in QUARANTINE.md.
 # Usage:
 #   bash scripts/restore_quarantine.sh           # Clone missing repos at pinned SHAs and strip .git
 #   bash scripts/restore_quarantine.sh --verify  # Verify post-strip canonical tree SHA-256 digests
@@ -51,6 +51,7 @@ ENTRIES=(
   "pdf2plot|https://github.com/adamkucharski/pdf2plot.git|99a8ee1d1e24a0859fea1cd06011280734ab82cb|d52bb78acad5a6b7cf2208615008e1251d1bd369d12743e934c7701b2fcc1940"
   "untwister|https://github.com/altf4/untwister.git|a42b8f8481b80fefc79d020bdf10fb062e76a232|efd7281ff2c57355ea101056c874172f690f34bb2172479994538e68d084b0ef"
   "Python-random-module-cracker|https://github.com/tna0y/Python-random-module-cracker.git|dc94a3cbe203427869d14aa88c5010706a0685ac|7280c8be7339770692d55624d1248ca72b9eeb42fd856b83ccb54facdc1877cd"
+  "figure-screen|https://github.com/CHandmer/figure-screen.git|53147c665afad023896003d5913fdffcbb65d77f|4b67dd218da20ba7886f64301e73ccafb3834caabca5906f0fab0a0c0bc8b8fd"
 )
 
 verify_one() {

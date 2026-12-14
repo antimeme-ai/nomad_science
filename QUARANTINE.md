@@ -1,6 +1,6 @@
 # Quarantine Manifest
 
-Tracked manifest for all **39** open-source forensic reference implementations and benchmark harnesses stored in gitignored `quarantine/`.
+Tracked manifest for all **40** open-source forensic reference implementations and benchmark harnesses stored in gitignored `quarantine/`.
 
 Every entry records its upstream URL, author/organization, pinned commit SHA, acquisition date (`2026-12-13`), license, canonical post-strip tree SHA-256 digest, role in `nomad_science`, and exact restoration command. All repositories were shallow-cloned with `GIT_LFS_SKIP_SMUDGE=1`, inspected prior to stripping, cleaned of all nested `.git` directories and `.DS_Store` files (verified zero remaining), and hashed under one uniform tree-digest algorithm.
 
@@ -67,7 +67,7 @@ Detailed Lane 2 notes: [`papers/frumentarii/02_quarantine_fragment.md`](papers/f
 
 ---
 
-## Lane 3 — Visual, Image, Plot, Spectra & Domain-Artifact Forensics (7 Entries)
+## Lane 3 — Visual, Image, Plot, Spectra & Domain-Artifact Forensics (8 Entries)
 
 | # | Directory | Upstream Repo | Pinned Commit SHA | License | Files (Symlinks) | Bytes | Post-Strip Tree SHA-256 |
 | ---: | :--- | :--- | :--- | :--- | ---: | ---: | :--- |
@@ -78,6 +78,7 @@ Detailed Lane 2 notes: [`papers/frumentarii/02_quarantine_fragment.md`](papers/f
 | 19 | `quarantine/figex2` | `https://github.com/Huang-AI4Medicine-Lab/FigEx2.git` | `d95df2078060702486285af80fb30c79d2842bd8` | Unspecified (Academic — study only) | 17 (0) | 937,943 | `0d98282d23f9d9c4aacb11b00569e0a832f99c8bc75821d076f3a3c935d67e93` |
 | 20 | `quarantine/exsclaim` | `https://github.com/MaterialEyes/exsclaim.git` | `003400ee7486568cd229d3ff012613baa2fa6554` | GPL-3.0 | 151 (0) | 8,211,996 | `8f3ed8766f37931b5b30efe180cf9c1f9d286929b53603adc4504619a6652b7e` |
 | 21 | `quarantine/vlm-ensemble-chart` | `https://github.com/tberkane/vlm-ensemble-chart.git` | `f6efaa9f2287096b968d3d082fda33a5061fe89f` | Apache-2.0 | 30 (0) | 176,094 | `1dbd32fb31ff32061181b57354d19374d81e9c2ccbf67d1e2bcea0f20ee03d15` |
+| 40 | `quarantine/figure-screen` | `https://github.com/CHandmer/figure-screen.git` | `53147c665afad023896003d5913fdffcbb65d77f` | MIT | 19 (0) | 132,419 | `4b67dd218da20ba7886f64301e73ccafb3834caabca5906f0fab0a0c0bc8b8fd` |
 
 - **`rsiil` (`phillipecardenuto`, 2025-03-27):** Synthetic multi-panel scientific forgery generator (`forgery_lib`) and pair-consistent `F1_CTP` evaluation oracle.
 - **`sherloq` (`GuidoBartoli`, 2026-07-16):** Classical pixel/DCT/ELA/JPEG-ghost/PRNU/resampling forensic suite + cautionary `crossCheck=True` O(M²) translation-only cloning anti-pattern.
@@ -86,8 +87,9 @@ Detailed Lane 2 notes: [`papers/frumentarii/02_quarantine_fragment.md`](papers/f
 - **`figex2` (`Huang-AI4Medicine-Lab`, 2026-09-06):** Qwen3-VL-8B + `[DET]` trigger + DAB-DETR caption-free compound-figure panel separator.
 - **`exsclaim` (`MaterialEyes`, 2022-03-26):** Classical 5-stage compound figure separator including microscopy scale-bar detection + CRNN/CTC `nm/px` unit extraction.
 - **`vlm-ensemble-chart` (`tberkane`, 2026-05-26):** Self-ensembling VLM chart extractor (fuzzy table clustering, per-cell median, MAD early stopping) + 4-library synthetic chart generator.
+- **`figure-screen` (`CHandmer`, 2026-12-10):** MIT-licensed author-centric cross-paper figure reuse pipeline (4-copy contrast-inverted RootSIFT, 16-NN crowd ratio `d < 0.7 * d_16`, IVF spherical k-means, curve-ink plot channel, ECC + high-pass NCC shifted-control verification), plus Lehmer-code `K=7` PRNG seed matcher (`seeded_rng.py`) and exact monotone SEM `CR`/`AVE` checker (`sem_check.py`).
 
-Detailed Lane 3 notes: [`papers/frumentarii/03_quarantine_fragment.md`](papers/frumentarii/03_quarantine_fragment.md).
+Detailed Lane 3 notes: [`papers/frumentarii/03_quarantine_fragment.md`](papers/frumentarii/03_quarantine_fragment.md) and [`papers/frumentarii/07_handmer_scienceaudit.md`](papers/frumentarii/07_handmer_scienceaudit.md).
 
 ---
 

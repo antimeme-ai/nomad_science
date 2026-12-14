@@ -646,3 +646,22 @@ impl ArxivIdPacked {
         Err(IdError::InvalidArxivId(raw.to_owned()))
     }
 }
+
+/// Canonical 64-bit hash of an author surname shared by reference splitters and citation matchers.
+///
+/// Normalizes ASCII case and strips surrounding whitespace/punctuation before taking the low
+/// 64 little-endian bytes of `BLAKE3`. Returns `0` for empty normalized inputs.
+#[must_use]
+pub fn hash_author_surname(raw: &str) -> u64 {
+    let trimmed = raw.trim().trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | '.' | ';' | ':' | '(' | ')' | '[' | ']' | '"')
+    });
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let normalized = trimmed.to_lowercase();
+    let digest = blake3::hash(normalized.as_bytes());
+    let mut lo = [0u8; 8];
+    lo.copy_from_slice(&digest.as_bytes()[..8]);
+    u64::from_le_bytes(lo)
+}

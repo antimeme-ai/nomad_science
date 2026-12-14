@@ -122,8 +122,8 @@ flowchart TB
 #### M1b — `crates/ns-ingest` JATS/TEI & Deterministic PDF Table Binder
 - **Purpose:** Supply real structured `TableBinding` rows from both JATS XML and PDFs into `ns-audit::stat`.
 - **Files:** `crates/ns-ingest/src/{jats.rs,table_binder.rs}`.
-- **Scope:** XXE-proof streaming `quick-xml` JATS/TEI (`<table-wrap>`, `<sub>`/`<sup>`, `<ref-list>`, `<sub-article>` isolation); deterministic PDF ruling-line + aligned whitespace column table reconstructor; shared header/cell binder (`M ± SD`, `M (SD)`, `n (%)`, `p = ...`, caption/footnote attachment, `binding_conf_q16`, `FLAG_LOW_SLOT_CONFIDENCE`).
-- **Red-First Oracles:** XXE entity-bomb rejection + lossless JATS `<table-wrap>` preservation; synthetic multi-column PDF tables with `Mean ± SD`, `Mean (SD)`, `n (%)`, superscript-glued means (`12.34^1`), and `"Data are mean (SE)"` footnotes asserting exact `TableBinding` rows.
+- **Scope:** XXE-proof streaming `quick-xml` JATS/TEI (`<table-wrap>`, `<sub>`/`<sup>`, `<ref-list>`, `<sub-article>` isolation, dense 2D `colspan`/`rowspan` grid expansion); deterministic PDF ruling-line + aligned whitespace column table reconstructor; shared header/cell binder (`M ± SD`, `M (SD)`, `n (%)`, `p = ...`, binding $N$ from the most specific header row, excluding SD/$z$-score/regression-$\beta$/change-$\Delta$ columns from bounded-integer mean slots, caption/footnote attachment, `binding_conf_q16`, `FLAG_LOW_SLOT_CONFIDENCE`).
+- **Red-First Oracles:** XXE entity-bomb rejection + lossless JATS `<table-wrap>` preservation (including merged `colspan`/`rowspan` expansion & most-specific header $N$); synthetic multi-column PDF tables with `Mean ± SD`, `Mean (SD)`, `n (%)`, superscript-glued means (`12.34^1`), SD/$z$/$\beta$/$\Delta$ negative controls, and `"Data are mean (SE)"` footnotes asserting exact `TableBinding` rows.
 
 #### M3 — `crates/ns-audit::refs` & `nomad sync`
 - **Purpose:** Pinned open-license registry compilers + sound offline temporal retractions/hijacked venues + opt-in DataCite phantom-ref & Myers `M2` sneaked-ref verifier.
@@ -134,8 +134,8 @@ flowchart TB
 #### M4b — `crates/ns-audit::stat` Granularity, Table-Global Expander & `CLOSURE`/`SPRITE`
 - **Purpose:** Exact `GRIM`/`GRIMMER`/`DEBIT`/`BRIM`/`BRIMMER`/`BRIMMEST` + Gini $\alpha$-floor + table-global `SoftwareAwareToleranceExpander` + budgeted `CLOSURE`/`SPRITE`.
 - **Files:** `crates/ns-audit/src/stat/{granularity.rs,expander.rs}`.
-- **Refimpl Study:** `quarantine/scrutiny`, `quarantine/strait` (`certify-analytic.R`, `sd_bounds.R`), `quarantine/unsum`, `quarantine/rsprite2`.
-- **Red-First Oracles:** 15-mode forward-rounding model oracles; exhaustive small-`(n, W)` multiset oracle vs `BRIMMEST` (incl. `1–7, N=25, M=4.00, SD=2.94` phantom); SE-mode `i128` overflow auto-promotion to `BigInt`; `NonLatticeEstimator` & `MissingGranularity` abstention; table-global expander catching mixed Row-1-NumPy / Row-2-SPSS as `CrossRowSoftwareInconsistency` vs uniform `ddof=0` as `SilentDefaultBug`.
+- **Refimpl Study:** `quarantine/scrutiny`, `quarantine/strait` (`certify-analytic.R`, `sd_bounds.R`), `quarantine/unsum`, `quarantine/rsprite2`, `quarantine/figure-screen` (`sem_check.py`, `METHODS.md` §8 empirical GRIM/NHST traps).
+- **Red-First Oracles:** 15-mode forward-rounding model oracles; exhaustive small-`(n, W)` multiset oracle vs `BRIMMEST` (incl. `1–7, N=25, M=4.00, SD=2.94` phantom); SE-mode `i128` overflow auto-promotion to `BigInt`; `n < 5`, `NonLatticeEstimator`, Prism variance-$F$/pathway-$z$/post-hoc NHST context guards, & `MissingGranularity` abstention; exact monotone SEM `CR`/`AVE` interval check; table-global expander catching mixed Row-1-NumPy / Row-2-SPSS as `CrossRowSoftwareInconsistency` vs uniform `ddof=0` as `SilentDefaultBug`.
 
 #### M6a — `crates/ns-cli` Thin Spine & E2E Ingest-to-Stat Oracle
 - **Purpose:** Wire `nomad sync`, `nomad ingest`, `nomad scan` (PDF + JATS + `.csv`/`.tsv`/`.xlsx` + `--supplement-of`, `--registry-dir`, `--format md|json`, `--public-only`, `--allow-network`), strict output escaping, per-detector telemetry matrix, and mandatory E2E integration oracle.
@@ -158,7 +158,7 @@ Run `nomad sync` + `bash scripts/dogfood_pdfs.sh papers/pdfs context/dogfood_alp
 
 #### M5 — `crates/ns-audit::prng`
 - **Files:** `crates/ns-audit/src/prng/{engines.rs,matcher.rs,xlsx.rs}` + `scripts/gen_prng_goldens.py` (`uv run --with numpy,openpyxl`).
-- **Scope:** Bit-exact open-source verifiable engines only (`UnverifiedProprietary` markers for MATLAB `randn` / Stata `rnormal` / SPSS `RV.NORMAL`), SNR-adaptive `r_min(ρ) = 1 - 1.5/(2ρ²)` SIMD matcher (`a > 0`, `n >= 12`, `>= 60` info bits, non-monotone filter, `p_per_col < 10^-15`, chained multi-column offsets), precision-gated `1/32767` (`d >= 6`) & `1/2^24` (`d >= 9`) lattices, hardened streaming sparse `.xlsx` scanner (`BTreeMap`, DTD-rejected `quick-xml`, strict ZIP/XML caps, all `AdvisoryReview`).
+- **Scope:** Bit-exact open-source verifiable engines only (`UnverifiedProprietary` markers for MATLAB `randn` / Stata `rnormal` / SPSS `RV.NORMAL`), Lehmer-code (`K = 7`, tie-swap enumerated) ordinal-pattern bucket index accelerating our SNR-adaptive `r_min(ρ) = 1 - 1.5/(2ρ²)` SIMD matcher (`a > 0`, `n >= 12`, `>= 60` info bits, non-monotone filter, `p_per_col < 10^-15`, chained multi-column offsets), precision-gated `1/32767` (`d >= 6`) & `1/2^24` (`d >= 9`) lattices, hardened streaming sparse `.xlsx` scanner (`BTreeMap`, DTD-rejected `quick-xml`, strict ZIP/XML caps, all `AdvisoryReview`).
 - **Red-First Oracles:** Bit-exact golden stream checks (`uv` Python/NumPy + open R/Julia/glibc/msvcrt/Java/MATLAB-uniform vectors); rounded `d=1, σ=1.0` & `d=2, σ=0.1` affine + chained 2-col recovery (`> 99%` recall); `10^4` random Gaussian columns at `n=12` (`0` collisions); sorted-column rejection; `d=4` `1/32767` skip; authentic `openpyxl` sparse `XFD1048576`, zip-bomb, `calcChain.xml`, and `RAND()` `.xlsx` fixtures (`0` `DeterministicViolation`s).
 
 ### Wave 5 — M6b: `GATE 0-FULL` Meta-Audit, Tabular/JATS Dogfood & Readiness
