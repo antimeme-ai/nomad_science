@@ -1627,3 +1627,93 @@ fn finding_ids_are_deterministic_across_repeated_runs() {
         assert_ne!(f1.detector_id, DetectorId(0));
     }
 }
+
+#[test]
+fn iclac_pre_pmc_fp_guards_suppress_hek293_horse_surnames_digits_and_two_letter_acronyms() {
+    let iclac = IclacRegistry::from_entries(&[
+        IclacEntryInput {
+            cvcl_id: 2925,
+            name: "HEK".into(),
+            is_hela_contaminated: true,
+        },
+        IclacEntryInput {
+            cvcl_id: 9001,
+            name: "Horse".into(),
+            is_hela_contaminated: false,
+        },
+        IclacEntryInput {
+            cvcl_id: 9002,
+            name: "Parks".into(),
+            is_hela_contaminated: false,
+        },
+        IclacEntryInput {
+            cvcl_id: 9003,
+            name: "Yamada".into(),
+            is_hela_contaminated: false,
+        },
+        IclacEntryInput {
+            cvcl_id: 9004,
+            name: "222".into(),
+            is_hela_contaminated: false,
+        },
+        IclacEntryInput {
+            cvcl_id: 9005,
+            name: "OE".into(),
+            is_hela_contaminated: false,
+        },
+        IclacEntryInput {
+            cvcl_id: 1002,
+            name: "KB".into(),
+            is_hela_contaminated: true,
+        },
+        IclacEntryInput {
+            cvcl_id: 530,
+            name: "SK-N-MC".into(),
+            is_hela_contaminated: false,
+        },
+    ])
+    .expect("compile iclac");
+    let bundle = LexiconBundle {
+        pps: None,
+        iclac: Some(iclac),
+    };
+
+    let negatives = [
+        "Human embryonic kidney 293T (HEK 293T) cells were cultured in DMEM with 10% FBS.",
+        "HEK 293 cells were transfected with plasmid DNA in DMEM.",
+        "Slices were blocked in 5% horse serum and cultured in DMEM medium.",
+        "As reported by Parks et al. (2015), cultured cortical neurons showed altered firing.",
+        "Yamada 2016 examined cultured neurons in DMEM.",
+        "A total of 222 samples were cultured in DMEM and assayed by western blot.",
+        "Gene overexpression (OE) in cultured neurons grown in DMEM altered synaptic density.",
+    ];
+    for neg in negatives {
+        let slab = SlabBuilder::new().add_span(SpanSpec::body(neg)).build();
+        let view = DocView::try_new(&slab, None, None).unwrap();
+        let rep = audit_text_document(&view, Some(&bundle), &TextAuditConfig::default());
+        assert!(
+            rep.findings
+                .iter()
+                .all(|f| f.detector_id != DETECTOR_TEXT_ICLAC_CELL_LINE),
+            "Unexpected ICLAC false positive on: {neg} -> {:?}",
+            rep.findings
+        );
+    }
+
+    let positives = [
+        "SK-N-MC neuroblastoma cells were cultured in DMEM with 10% FBS.",
+        "KB cells were cultured in DMEM with 10% FBS.",
+        "Primary HEK cells were cultured in DMEM with 10% FBS.",
+    ];
+    for pos in positives {
+        let slab = SlabBuilder::new().add_span(SpanSpec::body(pos)).build();
+        let view = DocView::try_new(&slab, None, None).unwrap();
+        let rep = audit_text_document(&view, Some(&bundle), &TextAuditConfig::default());
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.detector_id == DETECTOR_TEXT_ICLAC_CELL_LINE),
+            "Expected genuine ICLAC hit on: {pos}"
+        );
+    }
+}

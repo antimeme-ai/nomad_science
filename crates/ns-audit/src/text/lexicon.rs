@@ -1121,7 +1121,15 @@ impl IclacRegistry {
                     continue;
                 }
                 let last_tok = first_tok + wc - 1;
-                let is_ambiguous = (entry.flags & ICLAC_FLAG_AMBIGUOUS_SHORT) != 0;
+                let is_single_plain_alpha_non_allcaps = wc == 1
+                    && entry.exact_name.bytes().all(|b| b.is_ascii_alphabetic())
+                    && entry.exact_name.bytes().any(|b| b.is_ascii_lowercase());
+                let is_pure_digits = !entry.exact_name.is_empty()
+                    && entry.exact_name.bytes().all(|b| b.is_ascii_digit());
+                let is_short_two_char = wc == 1 && entry.exact_name.len() <= 2;
+                let is_ambiguous = (entry.flags & ICLAC_FLAG_AMBIGUOUS_SHORT) != 0
+                    || is_single_plain_alpha_non_allcaps
+                    || is_pure_digits;
 
                 let win_start = first_tok.saturating_sub(context_window_tokens);
                 let win_end = (last_tok + 1 + context_window_tokens).min(raw_toks.len());
@@ -1147,6 +1155,22 @@ impl IclacRegistry {
                     {
                         continue;
                     }
+                }
+                if entry.exact_name == "HEK"
+                    && looks_like_hek293_context(&raw_toks, first_tok, last_tok, window_slice)
+                {
+                    continue;
+                }
+                if is_single_plain_alpha_non_allcaps
+                    && (looks_like_author_citation_or_reagent(&raw_toks, first_tok, last_tok)
+                        || !has_adjacent_cell_anchor(&raw_toks, first_tok, last_tok, 3))
+                {
+                    continue;
+                }
+                if (is_pure_digits || is_short_two_char)
+                    && !has_adjacent_cell_anchor(&raw_toks, first_tok, last_tok, 2)
+                {
+                    continue;
                 }
                 if looks_like_gas_or_chemical_symbol(
                     &blk.raw_text,
@@ -1381,6 +1405,67 @@ fn looks_like_data_size(toks: &[RawCaseToken], first_tok: usize, last_tok: usize
                 | "storage"
                 | "download"
         ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn looks_like_hek293_context(
+    toks: &[RawCaseToken],
+    _first_tok: usize,
+    last_tok: usize,
+    window: &[RawCaseToken],
+) -> bool {
+    if let Some(next) = toks.get(last_tok + 1)
+        && next.lc.starts_with("293")
+    {
+        return true;
+    }
+    let has_embryonic = window.iter().any(|t| t.lc == "embryonic");
+    let has_kidney = window.iter().any(|t| t.lc == "kidney");
+    has_embryonic && has_kidney
+}
+
+fn looks_like_author_citation_or_reagent(
+    toks: &[RawCaseToken],
+    _first_tok: usize,
+    last_tok: usize,
+) -> bool {
+    if let Some(next) = toks.get(last_tok + 1) {
+        if matches!(next.lc.as_str(), "serum" | "blood" | "radish") {
+            return true;
+        }
+        if next.lc == "et"
+            && toks
+                .get(last_tok + 2)
+                .is_some_and(|t| t.lc == "al")
+        {
+            return true;
+        }
+        if next.lc.len() == 4
+            && let Ok(yr) = next.lc.parse::<u16>()
+            && (1900..=2035).contains(&yr)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_adjacent_cell_anchor(
+    toks: &[RawCaseToken],
+    first_tok: usize,
+    last_tok: usize,
+    radius: usize,
+) -> bool {
+    let lo = first_tok.saturating_sub(radius);
+    let hi = (last_tok + 1 + radius).min(toks.len());
+    for (idx, t) in toks.iter().enumerate().take(hi).skip(lo) {
+        if idx >= first_tok && idx <= last_tok {
+            continue;
+        }
+        if matches!(t.lc.as_str(), "cell" | "cells" | "cellosaurus" | "cvcl") {
             return true;
         }
     }
