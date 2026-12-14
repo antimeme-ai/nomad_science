@@ -24,12 +24,22 @@ use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use ns_audit::corpus_reuse::{
+    CorpusReuseConfig, DETECTOR_DATA_TABLE_REUSE, DETECTOR_RASTER_CROSS_PAPER_PARTIAL,
+    DocReuseEntry, TableColumnSignature, audit_corpus_reuse, build_table_column_signature,
+    extract_title_shingles,
+};
 use ns_audit::prng::matcher::{MIN_COLUMN_LEN, NumericColumn, SeedBankIndex};
 use ns_audit::prng::{
     DETECTOR_PRNG_CHAINED_OFFSET, DETECTOR_PRNG_LATTICE_MSVCRT15, DETECTOR_PRNG_LATTICE_VBA24,
     DETECTOR_PRNG_SEED_MATCH, DETECTOR_XLSX_ARCHIVE_ERROR, DETECTOR_XLSX_CALC_CHAIN,
     DETECTOR_XLSX_HIDDEN_SHEET, DETECTOR_XLSX_PRECISION_MASK, DETECTOR_XLSX_VOLATILE_RAND,
     audit_csv_bytes, audit_prng_table_columns, audit_xlsx_bytes_with_simulation_label,
+};
+use ns_audit::raster::{
+    DETECTOR_RASTER_COPY_MOVE_CLONE, DETECTOR_RASTER_EDIT_ARTIFACT,
+    DETECTOR_RASTER_PANEL_DUPLICATION, DETECTOR_RASTER_PLOT_CURVE_REUSE,
+    DETECTOR_RASTER_SPLICE_SEAM, RasterAuditConfig, RasterInput, audit_raster_document,
 };
 use ns_audit::refs::online::{OnlineConfig, OnlineRefQuery, verify_references_online};
 use ns_audit::refs::{
@@ -67,7 +77,9 @@ use ns_audit::text::{
     audit_text_document,
 };
 use ns_audit::vector::{
-    DETECTOR_VECTOR_BIMODAL_MARKER, DETECTOR_VECTOR_INTERIOR_OCCLUSION,
+    DETECTOR_VECTOR_BAR_HEIGHT_MISMATCH, DETECTOR_VECTOR_BIMODAL_MARKER,
+    DETECTOR_VECTOR_CURVE_REUSE, DETECTOR_VECTOR_ERRORBAR_ANOMALY,
+    DETECTOR_VECTOR_INTERIOR_OCCLUSION, DETECTOR_VECTOR_SCATTER_REUSE,
     DETECTOR_VECTOR_SPECTRUM_BEZIER, VectorAuditConfig, audit_vector_document,
 };
 use ns_core::catalog::{
@@ -98,6 +110,7 @@ use ns_ingest::phantom_lint::{
     DETECTOR_CMAP_BROKEN, DETECTOR_CMAP_DIGIT_TAMPER, DETECTOR_PHANTOM_LINT,
     DETECTOR_PHANTOM_PROMPT_INJECTION,
 };
+use ns_ingest::raster_extract::ExtractedRaster;
 use ns_ingest::table_binder::enrich_slab_input_with_ast_and_tables;
 use rayon::prelude::*;
 use thiserror::Error;
@@ -165,6 +178,17 @@ const _: () = {
     assert!(DETECTOR_VECTOR_BIMODAL_MARKER.0 == 600);
     assert!(DETECTOR_VECTOR_INTERIOR_OCCLUSION.0 == 601);
     assert!(DETECTOR_VECTOR_SPECTRUM_BEZIER.0 == 602);
+    assert!(DETECTOR_VECTOR_CURVE_REUSE.0 == 603);
+    assert!(DETECTOR_VECTOR_SCATTER_REUSE.0 == 604);
+    assert!(DETECTOR_VECTOR_ERRORBAR_ANOMALY.0 == 605);
+    assert!(DETECTOR_VECTOR_BAR_HEIGHT_MISMATCH.0 == 606);
+    assert!(DETECTOR_RASTER_PANEL_DUPLICATION.0 == 700);
+    assert!(DETECTOR_RASTER_COPY_MOVE_CLONE.0 == 701);
+    assert!(DETECTOR_RASTER_SPLICE_SEAM.0 == 702);
+    assert!(DETECTOR_RASTER_PLOT_CURVE_REUSE.0 == 703);
+    assert!(DETECTOR_RASTER_EDIT_ARTIFACT.0 == 704);
+    assert!(DETECTOR_RASTER_CROSS_PAPER_PARTIAL.0 == 705);
+    assert!(DETECTOR_DATA_TABLE_REUSE.0 == 706);
 };
 
 #[derive(Debug, Error)]
@@ -269,6 +293,12 @@ struct ScanArgs {
     /// Explicitly opt into outbound online reference verification (strictly disabled by default).
     #[arg(long, default_value_t = false)]
     allow_network: bool,
+    /// Disable raster decoding and image forensics (700..=705) for fast text-only scans.
+    #[arg(long, default_value_t = false)]
+    no_raster: bool,
+    /// Disable post-scan cross-document corpus reuse analysis across multiple documents.
+    #[arg(long, default_value_t = false)]
+    no_corpus_reuse: bool,
     /// Optional parent document `DocId` (32-char hex) for tabular supplements.
     #[arg(long)]
     supplement_of: Option<String>,
@@ -328,6 +358,7 @@ struct ColdPersistPayload {
 struct ColdParseOutput {
     parsed: Option<(BaseSlab, Vec<FindingRecord>)>,
     persist: ColdPersistPayload,
+    extracted_rasters: Vec<ExtractedRaster>,
 }
 
 struct IngestWorkerResult {
@@ -341,6 +372,7 @@ struct IngestWorkerResult {
 
 struct DocScanOutcome {
     doc_id: DocId,
+    doc_label: String,
     warm_replayed: bool,
     skipped: bool,
     cold_persist: Option<ColdPersistPayload>,
@@ -351,14 +383,18 @@ struct DocScanOutcome {
     nhst_checked: u64,
     refs_checked: u64,
     vector_checked: u64,
+    rasters_analyzed: u64,
     prng_columns_checked: u64,
     xlsx_sheets_checked: u64,
+    reuse_entry: Option<DocReuseEntry>,
 }
 
 struct SharedScanContext<'a> {
     run_id: RunId,
     supplement_of: Option<DocId>,
     allow_network: bool,
+    no_raster: bool,
+    no_corpus_reuse: bool,
     lexicon_bundle: Option<&'a LexiconBundle>,
     ref_registries: &'a RefRegistryBundle,
     seed_bank: &'a SeedBankIndex,
@@ -604,11 +640,156 @@ fn read_le_u64(b: &[u8], off: usize) -> Option<u64> {
     ]))
 }
 
+fn read_le_f32(b: &[u8], off: usize) -> Option<f32> {
+    let s = b.get(off..off + 4)?;
+    Some(f32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
 fn read_le_f64(b: &[u8], off: usize) -> Option<f64> {
     let s = b.get(off..off + 8)?;
     Some(f64::from_le_bytes([
         s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
     ]))
+}
+
+const fn curve_flip_mode_name(mode: u8) -> &'static str {
+    match mode {
+        0 => "normal",
+        1 => "h_mirror",
+        2 => "v_flip",
+        _ => "unknown",
+    }
+}
+
+const fn panel_transform_name(code: u8) -> &'static str {
+    match code & 0x0f {
+        0 => "orig",
+        1 => "flipH",
+        2 => "flipV",
+        3 => "rot90",
+        4 => "rot180",
+        5 => "rot270",
+        6 => "transpose",
+        7 => "antitranspose",
+        8 => "orig+invert",
+        9 => "flipH+invert",
+        10 => "flipV+invert",
+        11 => "rot90+invert",
+        12 => "rot180+invert",
+        13 => "rot270+invert",
+        14 => "transpose+invert",
+        _ => "antitranspose+invert",
+    }
+}
+
+const fn copy_move_kind_name(kind: u8) -> &'static str {
+    match kind {
+        0 => "dup",
+        1 => "clone",
+        2 => "mirror",
+        3 => "invert_dup",
+        4 => "invert_mirror",
+        _ => "unknown",
+    }
+}
+
+const fn keypoint_view_name(view: u8) -> &'static str {
+    match view {
+        0 => "orig",
+        1 => "flipH",
+        2 => "invert",
+        3 => "flipH+invert",
+        _ => "unknown",
+    }
+}
+
+fn describe_corpus_finding(f: &FindingRecord, label_a: &str, label_b: &str) -> String {
+    let wb = &f.witness_blob;
+    if f.detector_id == DETECTOR_VECTOR_CURVE_REUSE
+        && wb.starts_with(b"CCRV")
+        && let (Some(pa), Some(pb), Some(&flip), Some(r2_q16)) = (
+            read_le_u32(wb, 20),
+            read_le_u32(wb, 24),
+            wb.get(28),
+            read_le_u16(wb, 29),
+        )
+    {
+        let r2 = f64::from(r2_q16) / 65_535.0;
+        return format!(
+            "Cross-paper vector curve reuse ({label_a} p.{pa} <-> {label_b} p.{pb}, mode={}, R2={r2:.4})",
+            curve_flip_mode_name(flip)
+        );
+    }
+    if f.detector_id == DETECTOR_VECTOR_SCATTER_REUSE
+        && wb.starts_with(b"CSCT")
+        && let (Some(pa), Some(pb), Some(matched), Some(rmse_q16)) = (
+            read_le_u32(wb, 20),
+            read_le_u32(wb, 24),
+            read_le_u32(wb, 28),
+            read_le_u16(wb, 32),
+        )
+    {
+        let rmse = f64::from(rmse_q16) / 65_535.0;
+        return format!(
+            "Cross-paper vector scatter reuse ({label_a} p.{pa} <-> {label_b} p.{pb}, matched={matched}, bidir_rmse={rmse:.4})"
+        );
+    }
+    if f.detector_id == DETECTOR_RASTER_PANEL_DUPLICATION
+        && wb.starts_with(b"CPAN")
+        && let (Some(pa), Some(pb), Some(&tcode), Some(ncc_q16), Some(hp_q16)) = (
+            read_le_u32(wb, 20),
+            read_le_u32(wb, 24),
+            wb.get(28),
+            read_le_u16(wb, 29),
+            read_le_u16(wb, 31),
+        )
+    {
+        let ncc = f64::from(ncc_q16) / 65_535.0;
+        let hp = f64::from(hp_q16) / 65_535.0;
+        return format!(
+            "Cross-paper raster panel duplication ({label_a} p.{pa} <-> {label_b} p.{pb}, transform={}, ncc={ncc:.4}, hp_ncc={hp:.4})",
+            panel_transform_name(tcode)
+        );
+    }
+    if f.detector_id == DETECTOR_RASTER_CROSS_PAPER_PARTIAL
+        && wb.starts_with(b"CKPT")
+        && let (Some(pa), Some(pb), Some(&is_plot), Some(&view), Some(inliers), Some(scale_q16)) = (
+            read_le_u32(wb, 20),
+            read_le_u32(wb, 24),
+            wb.get(28),
+            wb.get(29),
+            read_le_u32(wb, 30),
+            read_le_u16(wb, 34),
+        )
+    {
+        let chan = if is_plot != 0 { "plot" } else { "photo" };
+        let scale = f64::from(scale_q16) / 10_000.0;
+        return format!(
+            "Cross-paper raster {chan} partial-crop reuse ({label_a} p.{pa} <-> {label_b} p.{pb}, view={}, inliers={inliers}, scale={scale:.3})",
+            keypoint_view_name(view)
+        );
+    }
+    if f.detector_id == DETECTOR_DATA_TABLE_REUSE
+        && wb.starts_with(b"CTBL")
+        && let (Some(pa), Some(pb), Some(len), Some(&mode), Some(r_q16)) = (
+            read_le_u32(wb, 20),
+            read_le_u32(wb, 24),
+            read_le_u16(wb, 28),
+            wb.get(30),
+            read_le_u16(wb, 31),
+        )
+    {
+        let mode_str = if mode == 0 { "exact" } else { "affine" };
+        let r = f64::from(r_q16) / 65_535.0;
+        return format!(
+            "Cross-paper data-table column reuse ({label_a} p.{pa} <-> {label_b} p.{pb}, mode={mode_str}, len={len}, r={r:.4})"
+        );
+    }
+    format!(
+        "Cross-paper {} ({label_a} <-> {label_b}, witness={}B)",
+        detector_name(f.detector_id),
+        wb.len()
+    )
 }
 
 fn describe_finding(f: &FindingRecord, slab: &BaseSlab) -> String {
@@ -815,6 +996,198 @@ fn describe_finding(f: &FindingRecord, slab: &BaseSlab) -> String {
     if f.detector_id == DETECTOR_VECTOR_SPECTRUM_BEZIER {
         return format!("Vector 1D-spectrum Bezier anomaly (page={})", f.page_idx);
     }
+    if f.detector_id == DETECTOR_VECTOR_CURVE_REUSE
+        && f.witness_blob.starts_with(b"VCRV")
+        && let (Some(pa), Some(pb), Some(&flip), Some(r2_q16), Some(err_q16), Some(turns)) = (
+            read_le_u32(&f.witness_blob, 4),
+            read_le_u32(&f.witness_blob, 8),
+            f.witness_blob.get(12),
+            read_le_u16(&f.witness_blob, 13),
+            read_le_u16(&f.witness_blob, 15),
+            read_le_u16(&f.witness_blob, 17),
+        )
+    {
+        let r2 = f64::from(r2_q16) / 65_535.0;
+        let max_err = f64::from(err_q16) / 65_535.0;
+        return format!(
+            "Vector curve reuse (pages {pa} <-> {pb}, mode={}, R2={r2:.4}, max_err={max_err:.4}, turns={turns})",
+            curve_flip_mode_name(flip)
+        );
+    }
+    if f.detector_id == DETECTOR_VECTOR_SCATTER_REUSE
+        && f.witness_blob.starts_with(b"VSCT")
+        && let (Some(pa), Some(pb), Some(matched), Some(total), Some(rmse_q16)) = (
+            read_le_u32(&f.witness_blob, 4),
+            read_le_u32(&f.witness_blob, 8),
+            read_le_u16(&f.witness_blob, 12),
+            read_le_u16(&f.witness_blob, 14),
+            read_le_u16(&f.witness_blob, 16),
+        )
+    {
+        let rmse = f64::from(rmse_q16) / 65_535.0;
+        return format!(
+            "Vector scatter-cloud reuse (pages {pa} <-> {pb}, matched={matched}/{total}, bidir_rmse={rmse:.4})"
+        );
+    }
+    if f.detector_id == DETECTOR_VECTOR_ERRORBAR_ANOMALY
+        && f.witness_blob.starts_with(b"VERR")
+        && let (Some(&mode), Some(pg), Some(cnt), Some(val_q8)) = (
+            f.witness_blob.get(4),
+            read_le_u32(&f.witness_blob, 5),
+            read_le_u16(&f.witness_blob, 9),
+            read_le_u16(&f.witness_blob, 11),
+        )
+    {
+        let pt_val = f64::from(val_q8) / 256.0;
+        if mode == 1 {
+            let span_pct = read_le_u16(&f.witness_blob, 13)
+                .map_or(0.0, |q| (f64::from(q) / 65_535.0) * 100.0);
+            return format!(
+                "Vector constant-length error bars (page={pg}, count={cnt}, mean_len={pt_val:.2}pt, mid_span={span_pct:.1}%)"
+            );
+        }
+        return format!(
+            "Vector baseline-breaching error bars (page={pg}, count={cnt}, max_breach={pt_val:.2}pt)"
+        );
+    }
+    if f.detector_id == DETECTOR_VECTOR_BAR_HEIGHT_MISMATCH
+        && f.witness_blob.starts_with(b"VBAR")
+        && let (Some(pg), Some(lbl), Some(cal), Some(err_q16)) = (
+            read_le_u32(&f.witness_blob, 4),
+            read_le_f32(&f.witness_blob, 8),
+            read_le_f32(&f.witness_blob, 12),
+            read_le_u16(&f.witness_blob, 16),
+        )
+    {
+        let err_pct = (f64::from(err_q16) / 65_535.0) * 100.0;
+        return format!(
+            "Vector bar-height mismatch (page={pg}, label={lbl:.2}, calibrated={cal:.2}, rel_err={err_pct:.1}%)"
+        );
+    }
+    if f.detector_id == DETECTOR_RASTER_PANEL_DUPLICATION
+        && f.witness_blob.starts_with(b"RPAN")
+        && let (
+            Some(fa),
+            Some(fb),
+            Some(pa),
+            Some(pb),
+            Some(&tcode),
+            Some(ncc_q16),
+            Some(hp_q16),
+            Some(null_q16),
+        ) = (
+            read_le_u32(&f.witness_blob, 4),
+            read_le_u32(&f.witness_blob, 8),
+            read_le_u32(&f.witness_blob, 12),
+            read_le_u32(&f.witness_blob, 16),
+            f.witness_blob.get(20),
+            read_le_u16(&f.witness_blob, 21),
+            read_le_u16(&f.witness_blob, 23),
+            read_le_u16(&f.witness_blob, 25),
+        )
+    {
+        let ncc = f64::from(ncc_q16) / 65_535.0;
+        let hp = f64::from(hp_q16) / 65_535.0;
+        let null = f64::from(null_q16) / 65_535.0;
+        return format!(
+            "Raster panel duplication (pages {pa} <-> {pb}, figs {fa} <-> {fb}, transform={}, ncc={ncc:.4}, hp_ncc={hp:.4}, null_ncc={null:.4})",
+            panel_transform_name(tcode)
+        );
+    }
+    if f.detector_id == DETECTOR_RASTER_COPY_MOVE_CLONE
+        && f.witness_blob.starts_with(b"RCLN")
+        && let (Some(&kind), Some(fa), Some(fb), Some(inliers), Some(scale_q16), Some(hp_q16)) = (
+            f.witness_blob.get(4),
+            read_le_u32(&f.witness_blob, 5),
+            read_le_u32(&f.witness_blob, 9),
+            read_le_u16(&f.witness_blob, 13),
+            read_le_u16(&f.witness_blob, 15),
+            read_le_u16(&f.witness_blob, 17),
+        )
+    {
+        let scale = f64::from(scale_q16) / 10_000.0;
+        let hp = f64::from(hp_q16) / 65_535.0;
+        return format!(
+            "Raster copy-move/{} (page={}, figs {fa} <-> {fb}, inliers={inliers}, scale={scale:.3}, hp_ncc={hp:.4})",
+            copy_move_kind_name(kind),
+            f.page_idx
+        );
+    }
+    if f.detector_id == DETECTOR_RASTER_SPLICE_SEAM
+        && f.witness_blob.starts_with(b"RSPL")
+        && let (Some(&mode), Some(fig), Some(coord), Some(score_q16)) = (
+            f.witness_blob.get(4),
+            read_le_u32(&f.witness_blob, 5),
+            read_le_u32(&f.witness_blob, 9),
+            read_le_u16(&f.witness_blob, 13),
+        )
+    {
+        let score = f64::from(score_q16) / 1000.0;
+        return match mode {
+            0 => format!(
+                "Raster vertical splice seam (page={}, fig={fig}, x={coord}px, z={score:.2})",
+                f.page_idx
+            ),
+            1 => format!(
+                "Raster horizontal splice seam (page={}, fig={fig}, y={coord}px, z={score:.2})",
+                f.page_idx
+            ),
+            _ => format!(
+                "Raster flat-fill eraser patch (page={}, fig={fig}, xy=({},{}), ring_std={score:.2})",
+                f.page_idx,
+                coord & 0xffff,
+                coord >> 16
+            ),
+        };
+    }
+    if f.detector_id == DETECTOR_RASTER_PLOT_CURVE_REUSE
+        && f.witness_blob.starts_with(b"RPLT")
+        && let (Some(&kind), Some(fa), Some(fb), Some(inliers), Some(sx_q16), Some(sy_q16)) = (
+            f.witness_blob.get(4),
+            read_le_u32(&f.witness_blob, 5),
+            read_le_u32(&f.witness_blob, 9),
+            read_le_u16(&f.witness_blob, 13),
+            read_le_u16(&f.witness_blob, 15),
+            read_le_u16(&f.witness_blob, 17),
+        )
+    {
+        let scope = if kind == 1 { "same_fig" } else { "cross_fig" };
+        let sx = f64::from(sx_q16) / 10_000.0;
+        let sy = f64::from(sy_q16) / 10_000.0;
+        return format!(
+            "Raster plot curve reuse ({scope}, page={}, figs {fa} <-> {fb}, inliers={inliers}, scale=({sx:.3},{sy:.3}))",
+            f.page_idx
+        );
+    }
+    if f.detector_id == DETECTOR_RASTER_EDIT_ARTIFACT
+        && f.witness_blob.starts_with(b"RJPG")
+        && let (Some(&mode), Some(fig), Some(&phase), Some(ratio_q16)) = (
+            f.witness_blob.get(4),
+            read_le_u32(&f.witness_blob, 5),
+            f.witness_blob.get(9),
+            read_le_u16(&f.witness_blob, 10),
+        )
+    {
+        let ratio = f64::from(ratio_q16) / 1000.0;
+        if mode == 0 {
+            return format!(
+                "Raster JPEG 8x8 grid misalignment (page={}, fig={fig}, phase=({},{}), ratio={ratio:.2})",
+                f.page_idx,
+                phase >> 4,
+                phase & 0x0f
+            );
+        }
+        return format!(
+            "Raster editor metadata + noise outlier (page={}, fig={fig}, var_ratio={ratio:.2})",
+            f.page_idx
+        );
+    }
+    if matches!(
+        f.detector_id,
+        DETECTOR_RASTER_CROSS_PAPER_PARTIAL | DETECTOR_DATA_TABLE_REUSE
+    ) {
+        return describe_corpus_finding(f, "docA", "docB");
+    }
 
     let s = f.byte_start as usize;
     let e = (f.byte_end as usize).min(slab.text_buf().len());
@@ -838,6 +1211,7 @@ fn parse_cold_document(
     input: &LoadedInput,
     run_id: RunId,
     supplement_of: Option<DocId>,
+    extract_rasters: bool,
 ) -> Result<ColdParseOutput, CliError> {
     let doc_id = input.doc_id;
     let content_blake3 = input.content_blake3;
@@ -846,6 +1220,7 @@ fn parse_cold_document(
         InputKind::Pdf => {
             let pdf_cfg = PdfIngestConfig {
                 run_id,
+                extract_rasters,
                 ..PdfIngestConfig::default()
             };
             match ingest_pdf_bytes(&input.bytes, &pdf_cfg) {
@@ -874,6 +1249,7 @@ fn parse_cold_document(
                     Ok(ColdParseOutput {
                         parsed: Some((slab, pdf_out.findings)),
                         persist,
+                        extracted_rasters: pdf_out.extracted_rasters,
                     })
                 }
                 Err(err) => {
@@ -899,6 +1275,7 @@ fn parse_cold_document(
                     Ok(ColdParseOutput {
                         parsed: None,
                         persist,
+                        extracted_rasters: Vec::new(),
                     })
                 }
             }
@@ -921,6 +1298,7 @@ fn parse_cold_document(
                 Ok(ColdParseOutput {
                     parsed: Some((jats_out.slab, Vec::new())),
                     persist,
+                    extracted_rasters: Vec::new(),
                 })
             }
             Err(err) => {
@@ -946,6 +1324,7 @@ fn parse_cold_document(
                 Ok(ColdParseOutput {
                     parsed: None,
                     persist,
+                    extracted_rasters: Vec::new(),
                 })
             }
         },
@@ -1011,6 +1390,7 @@ fn parse_cold_document(
             Ok(ColdParseOutput {
                 parsed: Some((slab, Vec::new())),
                 persist,
+                extracted_rasters: Vec::new(),
             })
         }
         InputKind::Unsupported => Err(CliError::InvalidArg("unsupported input kind".to_owned())),
@@ -2246,17 +2626,76 @@ fn count_csv_qualifying_columns(bytes: &[u8], delim: u8) -> u64 {
     counts.into_iter().filter(|&c| c >= MIN_COLUMN_LEN).count() as u64
 }
 
+fn extract_table_reuse_columns(
+    doc_id: DocId,
+    table: &TableRec,
+    slab: &BaseSlab,
+    cell_numbers: &HashMap<u32, Vec<ReportedNumber>>,
+) -> Vec<TableColumnSignature> {
+    let cells = slab.cells();
+    let c0 = table.cell_start as usize;
+    let c1 = (table.cell_end as usize).min(cells.len());
+    if c0 >= c1 {
+        return Vec::new();
+    }
+
+    let mut per_col: BTreeMap<u16, Vec<(u32, f64, u8)>> = BTreeMap::new();
+    for cell in &cells[c0..c1] {
+        if cell.role_enum != CELL_ROLE_DATA {
+            continue;
+        }
+        let Some(num) = parse_cell_primary_number(slab, cell, cell_numbers) else {
+            continue;
+        };
+        if num.comparator != Comparator::Exact as u8 {
+            continue;
+        }
+        let Some(val) = reported_number_to_f64(&num) else {
+            continue;
+        };
+        let dec = if num.precision_exp != UNKNOWN_PRECISION_EXP && num.precision_exp < 0 {
+            u8::try_from(num.precision_exp.unsigned_abs()).unwrap_or(u8::MAX)
+        } else {
+            0
+        };
+        per_col
+            .entry(cell.col)
+            .or_default()
+            .push((cell.row, val, dec));
+    }
+
+    let mut out = Vec::new();
+    for (col_idx, mut rows) in per_col {
+        rows.sort_by_key(|&(r, _, _)| r);
+        let vals: Vec<f64> = rows.iter().map(|&(_, v, _)| v).collect();
+        let decs: Vec<u8> = rows.iter().map(|&(_, _, d)| d).collect();
+        if let Some(sig) = build_table_column_signature(
+            doc_id,
+            table.table_id,
+            table.page_idx,
+            col_idx,
+            &vals,
+            &decs,
+        ) {
+            out.push(sig);
+        }
+    }
+    out
+}
+
 fn scan_prepared_document(
     prep: PreparedDoc,
     ctx: &SharedScanContext<'_>,
 ) -> Result<DocScanOutcome, CliError> {
     let doc_id = prep.input.doc_id;
+    let content_blake3 = prep.input.content_blake3;
     let label = prep.input.label.clone();
     let kind = prep.input.kind;
 
     if kind == InputKind::Unsupported {
         return Ok(DocScanOutcome {
             doc_id,
+            doc_label: label,
             warm_replayed: false,
             skipped: true,
             cold_persist: None,
@@ -2267,25 +2706,47 @@ fn scan_prepared_document(
             nhst_checked: 0,
             refs_checked: 0,
             vector_checked: 0,
+            rasters_analyzed: 0,
             prng_columns_checked: 0,
             xlsx_sheets_checked: 0,
+            reuse_entry: None,
         });
     }
 
     // 1. Load warm slab OR parse cold
-    let (slab, warm_replayed, cold_persist, mut doc_findings) =
+    let (slab, warm_replayed, cold_persist, mut doc_findings, extracted_rasters) =
         if let Some(cached_bytes) = prep.warm_slab_bytes
             && let Ok(decoded) = decode_base_slab(&cached_bytes)
         {
-            (decoded, true, None, prep.warm_ingest_findings)
+            let warm_rasters = if !ctx.no_raster
+                && kind == InputKind::Pdf
+                && !decoded.figures().is_empty()
+            {
+                let pdf_cfg = PdfIngestConfig {
+                    run_id: ctx.run_id,
+                    extract_rasters: true,
+                    ..PdfIngestConfig::default()
+                };
+                ingest_pdf_bytes(&prep.input.bytes, &pdf_cfg)
+                    .map_or_else(|_| Vec::new(), |out| out.extracted_rasters)
+            } else {
+                Vec::new()
+            };
+            (decoded, true, None, prep.warm_ingest_findings, warm_rasters)
         } else {
-            let ColdParseOutput { parsed, persist } =
-                parse_cold_document(&prep.input, ctx.run_id, ctx.supplement_of)?;
+            let ColdParseOutput {
+                parsed,
+                persist,
+                extracted_rasters,
+            } = parse_cold_document(&prep.input, ctx.run_id, ctx.supplement_of, !ctx.no_raster)?;
             match parsed {
-                Some((slab, ingest_findings)) => (slab, false, Some(persist), ingest_findings),
+                Some((slab, ingest_findings)) => {
+                    (slab, false, Some(persist), ingest_findings, extracted_rasters)
+                }
                 None => {
                     return Ok(DocScanOutcome {
                         doc_id,
+                        doc_label: label,
                         warm_replayed: false,
                         skipped: true,
                         cold_persist: Some(persist),
@@ -2296,8 +2757,10 @@ fn scan_prepared_document(
                         nhst_checked: 0,
                         refs_checked: 0,
                         vector_checked: 0,
+                        rasters_analyzed: 0,
                         prng_columns_checked: 0,
                         xlsx_sheets_checked: 0,
+                        reuse_entry: None,
                     });
                 }
             }
@@ -2308,8 +2771,10 @@ fn scan_prepared_document(
     let mut nhst_checked = slab.nhst_claims().len() as u64;
     let mut refs_checked = slab.refs().len() as u64;
     let mut vector_checked = 0u64;
+    let mut rasters_analyzed = 0u64;
     let mut prng_columns_checked = 0u64;
     let mut xlsx_sheets_checked = 0u64;
+    let mut reuse_entry: Option<DocReuseEntry> = None;
 
     if kind.is_tabular() {
         pages_scanned = 0;
@@ -2407,7 +2872,9 @@ fn scan_prepared_document(
         let text_report = audit_text_document(&view, ctx.lexicon_bundle, ctx.text_cfg);
         doc_findings.extend(text_report.findings);
 
-        // 2. M2b vector provenance & spectra (`vector`) + cross-detector plot->stat tool profile
+        // 2. M2b vector provenance, spectra, & Pillar 1 curve/scatter/chart forensics (`vector`)
+        let mut vec_curve_sigs = Vec::new();
+        let mut vec_scatter_sigs = Vec::new();
         let vector_tool = if kind == InputKind::Pdf || !slab.vector_prims().is_empty() {
             let vec_cfg = VectorAuditConfig {
                 run_id: ctx.run_id,
@@ -2416,10 +2883,55 @@ fn scan_prepared_document(
             let vec_report = audit_vector_document(&view, &vec_cfg);
             vector_checked = 1;
             doc_findings.extend(vec_report.findings);
+            if !ctx.no_corpus_reuse {
+                vec_curve_sigs = vec_report.curve_signatures;
+                vec_scatter_sigs = vec_report.scatter_signatures;
+            }
             (vec_report.inferred_tool != ToolProfileId::Unknown).then_some(vec_report.inferred_tool)
         } else {
             None
         };
+
+        // 2b. Pillar 3 pure-Rust raster figure & plot forensics (`raster`: 700..=704)
+        let (raster_panel_sigs, raster_keypoint_banks) =
+            if !ctx.no_raster && !extracted_rasters.is_empty() {
+                let raster_inputs: Vec<RasterInput<'_>> = extracted_rasters
+                    .iter()
+                    .map(|r| RasterInput {
+                        fig_id: r.fig_id,
+                        page_idx: r.page_idx,
+                        bbox: r.bbox,
+                        orig_width: r.orig_width,
+                        orig_height: r.orig_height,
+                        width: r.width,
+                        height: r.height,
+                        xobj_blake3: r.xobj_blake3,
+                        gray: &r.gray,
+                        is_photo_like: r.is_photo_like,
+                        is_jpeg: r.jpeg_meta.is_jpeg,
+                        has_photoshop_8bim: r.jpeg_meta.has_photoshop_8bim,
+                        has_adobe_app14: r.jpeg_meta.has_adobe_app14,
+                        has_gimp_or_editor_comment: r.jpeg_meta.has_gimp_or_editor_comment,
+                        dqt_count: r.jpeg_meta.dqt_count,
+                        dqt_hash: r.jpeg_meta.dqt_hash,
+                        est_quality_luma: r.jpeg_meta.est_quality_luma,
+                    })
+                    .collect();
+                let raster_cfg = RasterAuditConfig {
+                    run_id: ctx.run_id,
+                    ..RasterAuditConfig::default()
+                };
+                let raster_report = audit_raster_document(doc_id, &raster_inputs, &raster_cfg);
+                rasters_analyzed = u64::from(raster_report.images_analyzed);
+                doc_findings.extend(raster_report.findings);
+                if !ctx.no_corpus_reuse {
+                    (raster_report.panel_signatures, raster_report.keypoint_banks)
+                } else {
+                    (Vec::new(), Vec::new())
+                }
+            } else {
+                (Vec::new(), Vec::new())
+            };
 
         // 3. M3 offline reference & hijacked-venue forensics (`refs`)
         let doc_dates = DocDateMetadata {
@@ -2514,6 +3026,7 @@ fn scan_prepared_document(
         // 6. M4b (`expander` + SEM `CR`/`AVE`), M4c (`Carlisle`, `TerminalDigit`, `PORT`), M5 (`PRNG`)
         let methods_meta = slab.methods_meta().copied().unwrap_or_default();
         let cells = slab.cells();
+        let mut table_reuse_cols: Vec<TableColumnSignature> = Vec::new();
         for table in slab.tables() {
             let c0 = table.cell_start as usize;
             let c1 = (table.cell_end as usize).min(cells.len());
@@ -2628,6 +3141,32 @@ fn scan_prepared_document(
                     ctx.seed_bank,
                 ));
             }
+
+            // Pillar 4 corpus-exportable numeric table column signatures
+            if !ctx.no_corpus_reuse {
+                table_reuse_cols.extend(extract_table_reuse_columns(
+                    doc_id,
+                    table,
+                    &slab,
+                    &cell_numbers,
+                ));
+            }
+        }
+
+        if !ctx.no_corpus_reuse {
+            let title_prefix_len = slab.text_buf().len().min(4096);
+            let title_prefix = String::from_utf8_lossy(&slab.text_buf()[..title_prefix_len]);
+            let title_shingles = extract_title_shingles(&title_prefix);
+            reuse_entry = Some(DocReuseEntry {
+                doc_id,
+                content_blake3,
+                title_shingles,
+                curve_signatures: vec_curve_sigs,
+                scatter_signatures: vec_scatter_sigs,
+                panel_signatures: raster_panel_sigs,
+                keypoint_banks: raster_keypoint_banks,
+                table_columns: table_reuse_cols,
+            });
         }
     }
 
@@ -2655,6 +3194,7 @@ fn scan_prepared_document(
 
     Ok(DocScanOutcome {
         doc_id,
+        doc_label: label,
         warm_replayed,
         skipped: false,
         cold_persist,
@@ -2665,8 +3205,10 @@ fn scan_prepared_document(
         nhst_checked,
         refs_checked,
         vector_checked,
+        rasters_analyzed,
         prng_columns_checked,
         xlsx_sheets_checked,
+        reuse_entry,
     })
 }
 
@@ -2770,8 +3312,9 @@ fn run_ingest(args: IngestArgs) -> Result<(), CliError> {
                     ingest_findings: Vec::new(),
                 });
             }
-            let ColdParseOutput { parsed, persist } =
-                parse_cold_document(&input, run_id, supplement_of)?;
+            let ColdParseOutput {
+                parsed, persist, ..
+            } = parse_cold_document(&input, run_id, supplement_of, false)?;
             match parsed {
                 Some((_slab, ingest_findings)) => Ok(IngestWorkerResult {
                     doc_id,
@@ -2880,9 +3423,11 @@ fn run_scan(args: ScanArgs) -> Result<(), CliError> {
         b'n',
         b'-',
         b'v',
-        b'2',
+        b'3',
         u8::from(args.allow_network),
         u8::from(args.public_only),
+        u8::from(args.no_raster),
+        u8::from(args.no_corpus_reuse),
     ];
     let (_, config_blake3) = DocId::from_raw_bytes(&cfg_bytes);
     let run_id = catalog.begin_run(TOOL_SEMVER, IR_SCHEMA_VERSION, config_blake3)?;
@@ -2901,6 +3446,8 @@ fn run_scan(args: ScanArgs) -> Result<(), CliError> {
         run_id,
         supplement_of,
         allow_network: args.allow_network,
+        no_raster: args.no_raster,
+        no_corpus_reuse: args.no_corpus_reuse,
         lexicon_bundle: lexicon_bundle.as_ref(),
         ref_registries: &ref_registries,
         seed_bank,
@@ -2975,8 +3522,12 @@ fn run_scan(args: ScanArgs) -> Result<(), CliError> {
     let mut telemetry = DetectorTelemetry::default();
     let mut display_findings: Vec<FindingDisplay> = Vec::new();
     let mut written_docs: HashSet<DocId> = HashSet::new();
+    let mut doc_labels: HashMap<DocId, String> = HashMap::new();
+    let mut reuse_entries: Vec<DocReuseEntry> = Vec::new();
 
     for out in outcomes {
+        doc_labels.entry(out.doc_id).or_insert(out.doc_label);
+
         if let Some(persist) = out.cold_persist
             && written_docs.insert(out.doc_id)
         {
@@ -3001,12 +3552,19 @@ fn run_scan(args: ScanArgs) -> Result<(), CliError> {
         telemetry.nhst_checked = telemetry.nhst_checked.saturating_add(out.nhst_checked);
         telemetry.refs_checked = telemetry.refs_checked.saturating_add(out.refs_checked);
         telemetry.vector_checked = telemetry.vector_checked.saturating_add(out.vector_checked);
+        telemetry.rasters_analyzed = telemetry
+            .rasters_analyzed
+            .saturating_add(out.rasters_analyzed);
         telemetry.prng_columns_checked = telemetry
             .prng_columns_checked
             .saturating_add(out.prng_columns_checked);
         telemetry.xlsx_sheets_checked = telemetry
             .xlsx_sheets_checked
             .saturating_add(out.xlsx_sheets_checked);
+
+        if let Some(entry) = out.reuse_entry {
+            reuse_entries.push(entry);
+        }
 
         for finding in out.findings {
             *telemetry
@@ -3022,6 +3580,60 @@ fn run_scan(args: ScanArgs) -> Result<(), CliError> {
             catalog.record_finding(finding)?;
         }
         display_findings.extend(out.display_findings);
+    }
+
+    // Phase 4b: Pillar 4 corpus-wide cross-paper reuse pass (603, 604, 700, 705, 706)
+    if !args.no_corpus_reuse && reuse_entries.len() >= 2 {
+        let reuse_cfg = CorpusReuseConfig {
+            run_id,
+            ..CorpusReuseConfig::default()
+        };
+        let reuse_report = audit_corpus_reuse(&reuse_entries, &reuse_cfg);
+        let pair_map: HashMap<FindingId, (DocId, DocId)> = reuse_report
+            .pair_doc_ids
+            .into_iter()
+            .map(|(fid, doc_a, doc_b)| (fid, (doc_a, doc_b)))
+            .collect();
+
+        for finding in reuse_report.findings {
+            let (doc_label, label_a, label_b) = match pair_map.get(&finding.finding_id) {
+                Some(&(doc_a, doc_b)) => {
+                    let la = doc_labels
+                        .get(&doc_a)
+                        .cloned()
+                        .unwrap_or_else(|| doc_a.to_hex());
+                    let lb = doc_labels
+                        .get(&doc_b)
+                        .cloned()
+                        .unwrap_or_else(|| doc_b.to_hex());
+                    let combined = format!("{la} <-> {lb}");
+                    (combined, la, lb)
+                }
+                None => {
+                    let fallback = format!("{:032x}", finding.scope_id);
+                    (fallback.clone(), fallback.clone(), fallback)
+                }
+            };
+            let summary = describe_corpus_finding(&finding, &label_a, &label_b);
+            telemetry.corpus_reuse_findings = telemetry.corpus_reuse_findings.saturating_add(1);
+            *telemetry
+                .findings_by_class
+                .entry(finding.epistemic_class as u8)
+                .or_insert(0) += 1;
+            if finding.verdict == VerdictKind::Undecidable {
+                *telemetry
+                    .undecidable_counts
+                    .entry(undecidable_reason_name(finding.undecidable_reason).to_owned())
+                    .or_insert(0) += 1;
+            }
+            catalog.record_finding(finding.clone())?;
+            display_findings.push(FindingDisplay {
+                detector_name: detector_name(finding.detector_id).to_owned(),
+                doc_label,
+                summary,
+                finding,
+            });
+        }
     }
 
     catalog.flush()?;

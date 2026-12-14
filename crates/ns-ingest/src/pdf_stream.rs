@@ -44,6 +44,10 @@ use crate::phantom_lint::{
     CmapTamperEvidence, OpaqueFillRect, PageAuditInput, PhantomAuditSummary, RasterCoverageRect,
     SpanAuditInput, audit_document_visibility, pack_rgba,
 };
+use crate::raster_extract::{
+    ExtractedRaster, compute_photo_like, decode_and_downscale_to_gray,
+    filter_recurring_boilerplate_rasters, parse_jpeg_forensic_meta, scaled_dims,
+};
 
 /// Maximum input PDF file size accepted (512 MiB).
 pub const MAX_INPUT_FILE_BYTES: usize = 512 * 1024 * 1024;
@@ -117,6 +121,13 @@ pub const PRIM_CUBIC: u8 = 2;
 pub const PRIM_PATH: u8 = 3;
 pub const PRIM_MARKER_XOBJ: u8 = 4;
 
+/// Default maximum decoded raster side in pixels.
+pub const DEFAULT_MAX_RASTER_SIDE: u32 = 768;
+/// Default maximum extracted raster images per document.
+pub const DEFAULT_MAX_RASTERS_PER_DOC: usize = 128;
+/// Default maximum cumulative extracted grayscale raster bytes per document (32 MiB).
+pub const DEFAULT_MAX_RASTER_BYTES_PER_DOC: usize = 32 * 1024 * 1024;
+
 /// Configurable hard caps and run metadata for PDF ingestion.
 #[derive(Clone, Debug)]
 pub struct PdfIngestConfig {
@@ -128,6 +139,10 @@ pub struct PdfIngestConfig {
     pub max_total_text_bytes: usize,
     pub max_image_dim: u32,
     pub max_image_pixels: u64,
+    pub extract_rasters: bool,
+    pub max_raster_side: u32,
+    pub max_rasters_per_doc: usize,
+    pub max_raster_bytes_per_doc: usize,
 }
 
 impl Default for PdfIngestConfig {
@@ -141,6 +156,10 @@ impl Default for PdfIngestConfig {
             max_total_text_bytes: MAX_TOTAL_TEXT_BYTES,
             max_image_dim: MAX_IMAGE_DIM,
             max_image_pixels: MAX_IMAGE_PIXELS,
+            extract_rasters: true,
+            max_raster_side: DEFAULT_MAX_RASTER_SIDE,
+            max_rasters_per_doc: DEFAULT_MAX_RASTERS_PER_DOC,
+            max_raster_bytes_per_doc: DEFAULT_MAX_RASTER_BYTES_PER_DOC,
         }
     }
 }
@@ -186,6 +205,7 @@ pub struct PdfIngestOutput {
     pub phantom_summary: PhantomAuditSummary,
     pub findings: Vec<FindingRecord>,
     pub meta_strings: PdfMetaStrings,
+    pub extracted_rasters: Vec<ExtractedRaster>,
 }
 
 // ============================================================================
@@ -2790,6 +2810,10 @@ struct PageExtractDevice<'s> {
     max_chars_per_page: usize,
     max_image_dim: u32,
     max_image_pixels: u64,
+    extract_rasters: bool,
+    max_raster_side: u32,
+    max_rasters_per_doc: usize,
+    max_raster_bytes_per_doc: usize,
 
     // Shared output buffers
     text_buf: &'s mut Vec<u8>,
@@ -2799,6 +2823,8 @@ struct PageExtractDevice<'s> {
     figures: &'s mut Vec<FigureRec>,
     vector_prims: &'s mut Vec<VectorPrimitiveRec>,
     page_errors: &'s mut Vec<PageErrorRecord>,
+    extracted_rasters: &'s mut Vec<ExtractedRaster>,
+    cumulative_raster_bytes: &'s mut usize,
 
     // Per-page audit outputs
     fills: Vec<OpaqueFillRect>,
@@ -2849,6 +2875,8 @@ impl<'s> PageExtractDevice<'s> {
         figures: &'s mut Vec<FigureRec>,
         vector_prims: &'s mut Vec<VectorPrimitiveRec>,
         page_errors: &'s mut Vec<PageErrorRecord>,
+        extracted_rasters: &'s mut Vec<ExtractedRaster>,
+        cumulative_raster_bytes: &'s mut usize,
     ) -> Self {
         Self {
             doc_id,
@@ -2857,6 +2885,10 @@ impl<'s> PageExtractDevice<'s> {
             max_chars_per_page: cfg.max_chars_per_page,
             max_image_dim: cfg.max_image_dim,
             max_image_pixels: cfg.max_image_pixels,
+            extract_rasters: cfg.extract_rasters,
+            max_raster_side: cfg.max_raster_side,
+            max_rasters_per_doc: cfg.max_rasters_per_doc,
+            max_raster_bytes_per_doc: cfg.max_raster_bytes_per_doc,
             text_buf,
             raw_stream_buf,
             spans,
@@ -2864,6 +2896,8 @@ impl<'s> PageExtractDevice<'s> {
             figures,
             vector_prims,
             page_errors,
+            extracted_rasters,
+            cumulative_raster_bytes,
             fills: Vec::new(),
             rasters: Vec::new(),
             page_chars: 0,
@@ -3532,8 +3566,53 @@ impl<'a> Device<'a> for PageExtractDevice<'_> {
             _reserved: 0,
             b_extract_bits: 0.0,
         });
-        if matches!(image, Image::Raster(_)) {
+        if let Image::Raster(ref r) = image {
             self.rasters.push(RasterCoverageRect { z_order: z, bbox });
+
+            let bw = (bbox[2] - bbox[0]).abs();
+            let bh = (bbox[3] - bbox[1]).abs();
+            if self.extract_rasters
+                && bw >= 32.0
+                && bh >= 32.0
+                && w >= 24
+                && h >= 24
+                && w.max(h) >= 40
+                && self.extracted_rasters.len() < self.max_rasters_per_doc
+                && *self.cumulative_raster_bytes < self.max_raster_bytes_per_doc
+            {
+                let jpeg_meta = parse_jpeg_forensic_meta(&raw_bytes);
+                let target_dim = (w.max(h) > self.max_raster_side)
+                    .then(|| scaled_dims(w, h, self.max_raster_side));
+                let max_side = self.max_raster_side;
+                let mut decoded_gray: Option<(u32, u32, Vec<u8>)> = None;
+                r.with_rgba(
+                    |data, alpha| {
+                        decoded_gray =
+                            decode_and_downscale_to_gray(&data, alpha.as_ref(), max_side);
+                    },
+                    target_dim,
+                );
+                if let Some((dw, dh, gray)) = decoded_gray {
+                    let new_total = self.cumulative_raster_bytes.saturating_add(gray.len());
+                    if new_total <= self.max_raster_bytes_per_doc {
+                        let is_photo_like = compute_photo_like(&gray);
+                        *self.cumulative_raster_bytes = new_total;
+                        self.extracted_rasters.push(ExtractedRaster {
+                            fig_id,
+                            page_idx: self.page_idx,
+                            bbox,
+                            orig_width: w,
+                            orig_height: h,
+                            width: dw,
+                            height: dh,
+                            xobj_blake3: digest,
+                            gray,
+                            is_photo_like,
+                            jpeg_meta,
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -3794,6 +3873,8 @@ pub fn ingest_pdf_bytes(
     let mut vector_prims = Vec::new();
     let mut page_errors = Vec::new();
     let mut page_audit_inputs = Vec::with_capacity(num_pages);
+    let mut extracted_rasters = Vec::new();
+    let mut cumulative_raster_bytes = 0usize;
 
     let cache = InterpreterCache::new();
     let settings = InterpreterSettings::default();
@@ -3901,6 +3982,8 @@ pub fn ingest_pdf_bytes(
                 &mut figures,
                 &mut vector_prims,
                 &mut page_errors,
+                &mut extracted_rasters,
+                &mut cumulative_raster_bytes,
             );
             let mut ctx = Context::new(
                 initial_transform,
@@ -4026,6 +4109,7 @@ pub fn ingest_pdf_bytes(
 
     // 8. Group spans into reading-order blocks and encode BaseSlab (with 2D interval index)
     let blocks = build_blocks_from_spans(&pages, &mut spans);
+    let extracted_rasters = filter_recurring_boilerplate_rasters(extracted_rasters, &pages);
 
     let slab_input = BaseSlabInput {
         doc_id: doc_id.0,
@@ -4058,5 +4142,6 @@ pub fn ingest_pdf_bytes(
         phantom_summary,
         findings,
         meta_strings,
+        extracted_rasters,
     })
 }

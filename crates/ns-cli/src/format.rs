@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use ns_core::ids::{DetectorId, DocId};
+use ns_core::ids::{DetectorId, DocId, ScopeKind};
 use ns_core::verdict::{EpistemicClass, FindingRecord, UndecidableReason, VerdictKind};
 use serde::Serialize;
 
@@ -23,6 +23,8 @@ pub struct DetectorTelemetry {
     pub nhst_checked: u64,
     pub refs_checked: u64,
     pub vector_checked: u64,
+    pub rasters_analyzed: u64,
+    pub corpus_reuse_findings: u64,
     pub prng_columns_checked: u64,
     pub xlsx_sheets_checked: u64,
     pub elapsed_ms: u64,
@@ -72,6 +74,17 @@ pub const fn detector_name(id: DetectorId) -> &'static str {
         600 => "vector_bimodal_marker",
         601 => "vector_interior_occlusion",
         602 => "vector_spectrum_bezier",
+        603 => "vector_curve_reuse",
+        604 => "vector_scatter_reuse",
+        605 => "vector_errorbar_anomaly",
+        606 => "vector_bar_height_mismatch",
+        700 => "raster_panel_duplication",
+        701 => "raster_copy_move_clone",
+        702 => "raster_splice_seam",
+        703 => "raster_plot_curve_reuse",
+        704 => "raster_edit_artifact",
+        705 => "raster_cross_paper_partial",
+        706 => "data_table_reuse",
         _ => "unknown_detector",
     }
 }
@@ -304,6 +317,15 @@ pub fn filter_findings(findings: &[FindingDisplay], public_only: bool) -> Vec<Fi
         .collect()
 }
 
+/// Canonical human-readable name for a [`ScopeKind`].
+#[must_use]
+pub const fn scope_kind_name(sk: ScopeKind) -> &'static str {
+    match sk {
+        ScopeKind::Document => "Document",
+        ScopeKind::Collection => "Collection",
+    }
+}
+
 /// Canonical human-readable name for an [`EpistemicClass`].
 #[must_use]
 pub const fn epistemic_class_name(ec: EpistemicClass) -> &'static str {
@@ -410,6 +432,16 @@ pub fn render_markdown(report: &ScanReport, public_only: bool) -> String {
         out,
         "| `vector_checked` | {} |",
         report.telemetry.vector_checked
+    );
+    let _ = writeln!(
+        out,
+        "| `rasters_analyzed` | {} |",
+        report.telemetry.rasters_analyzed
+    );
+    let _ = writeln!(
+        out,
+        "| `corpus_reuse_findings` | {} |",
+        report.telemetry.corpus_reuse_findings
     );
     let _ = writeln!(
         out,
@@ -529,6 +561,8 @@ struct JsonTelemetry {
     nhst_checked: u64,
     refs_checked: u64,
     vector_checked: u64,
+    rasters_analyzed: u64,
+    corpus_reuse_findings: u64,
     prng_columns_checked: u64,
     xlsx_sheets_checked: u64,
     elapsed_ms: u64,
@@ -540,6 +574,7 @@ struct JsonTelemetry {
 struct JsonFinding {
     finding_id: String,
     run_id: u64,
+    scope_kind: &'static str,
     doc_id: String,
     doc_label: String,
     detector_id: u16,
@@ -597,7 +632,8 @@ pub fn render_json(report: &ScanReport, public_only: bool) -> Result<String, ser
             JsonFinding {
                 finding_id: format_hex_u128(f.finding_id.0),
                 run_id: f.run_id.0,
-                doc_id: DocId(f.scope_id).to_hex(),
+                scope_kind: scope_kind_name(f.scope_kind),
+                doc_id: format_hex_u128(f.scope_id),
                 doc_label: sanitize_untrusted_text(&item.doc_label, true),
                 detector_id: f.detector_id.0,
                 detector_name: sanitize_untrusted_text(&item.detector_name, true),
@@ -629,6 +665,8 @@ pub fn render_json(report: &ScanReport, public_only: bool) -> Result<String, ser
             nhst_checked: report.telemetry.nhst_checked,
             refs_checked: report.telemetry.refs_checked,
             vector_checked: report.telemetry.vector_checked,
+            rasters_analyzed: report.telemetry.rasters_analyzed,
+            corpus_reuse_findings: report.telemetry.corpus_reuse_findings,
             prng_columns_checked: report.telemetry.prng_columns_checked,
             xlsx_sheets_checked: report.telemetry.xlsx_sheets_checked,
             elapsed_ms: report.telemetry.elapsed_ms,

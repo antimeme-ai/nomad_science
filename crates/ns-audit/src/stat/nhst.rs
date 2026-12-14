@@ -1115,16 +1115,24 @@ pub fn evaluate_nhst(input: &NhstClaimInput, cfg: &NhstConfig) -> NhstEvaluation
     }
 
     // Gate 3: One-tailed check (`[p_min / 2, p_max / 2]` for symmetric two-tailed Z/t/r,
-    // plus opposite-tail `[1 - p_max / 2, 1 - p_min / 2]` for negative signed Z/t under
-    // `alternative = 'greater'`, e.g. `t(8.5) = -0.42, p = 0.66`).
+    // plus one-sided `Chi2(df = 1)` e.g. R `prop.test(..., alternative="greater")` when
+    // `NHST_CTX_ONE_TAILED` is set, and opposite-tail `[1 - p_max / 2, 1 - p_min / 2]` for
+    // negative signed Z/t under `alternative = 'greater'`, e.g. `t(8.5) = -0.42, p = 0.66`).
     // - With local `NHST_CTX_ONE_TAILED` cue -> `Undecidable(LocalOneTailedAmbiguity)` (`AdvisoryReview`).
     // - Without local cue on `Z`/`T` -> `Inconsistent` (`OneTailedAmbiguity`, strictly `AdvisoryReview`,
     //   NEVER auto-public `ExactMathImpossibility`!).
     let has_one_tailed_ctx = (input.context_flags & NHST_CTX_ONE_TAILED) != 0;
-    if matches!(
+    let is_chi2_df1 = input.stat_kind == NhstStatKind::Chi2
+        && input
+            .df1
+            .as_ref()
+            .and_then(|d| ExactDecimalInterval::exact_value(d).ok())
+            .is_some_and(|v| (v.to_f64() - 1.0).abs() <= 1e-12);
+    if (matches!(
         input.stat_kind,
         NhstStatKind::Z | NhstStatKind::T | NhstStatKind::R
-    ) && (has_one_tailed_ctx || matches!(input.stat_kind, NhstStatKind::Z | NhstStatKind::T))
+    ) && (has_one_tailed_ctx || matches!(input.stat_kind, NhstStatKind::Z | NhstStatKind::T)))
+        || (is_chi2_df1 && has_one_tailed_ctx)
     {
         let (matches_1t_same, _) =
             matches_reported_p(0.5 * p_min, 0.5 * p_max, rep_lo, rep_hi, cmp, alpha);
@@ -1269,4 +1277,93 @@ pub fn evaluate_nhst_claim_rec(
         context_flags: rec.context_flags,
     };
     evaluate_nhst(&input, cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use ns_core::number::{Comparator, ReportedNumber, SourceChannel};
+    use ns_core::verdict::{EpistemicClass, UndecidableReason, VerdictKind};
+
+    use crate::stat::nhst::{
+        NHST_CTX_ONE_TAILED, NhstClaimInput, NhstConfig, NhstOutcome, NhstStatKind, evaluate_nhst,
+    };
+
+    fn num(mantissa: i128, scale: i16, precision_exp: i16) -> ReportedNumber {
+        ReportedNumber::new(
+            0,
+            0,
+            u32::MAX,
+            0,
+            0,
+            mantissa,
+            scale,
+            precision_exp,
+            4,
+            Comparator::Exact,
+            SourceChannel::TextBuf,
+            0,
+        )
+    }
+
+    #[test]
+    fn one_sided_chi2_df1_accepts_half_p_with_one_tailed_context() {
+        let cfg = NhstConfig::default();
+        // chi2(1) = 3.834 -> two-tailed p ~= 0.05022, one-sided p ~= 0.02511 (matches p = 0.025).
+        let eval_1t = evaluate_nhst(
+            &NhstClaimInput {
+                stat_kind: NhstStatKind::Chi2,
+                stat: num(3834, -3, -3),
+                df1: Some(num(1, 0, 0)),
+                df2: None,
+                p_reported: num(25, -3, -3),
+                context_flags: NHST_CTX_ONE_TAILED,
+            },
+            &cfg,
+        );
+        assert_eq!(eval_1t.verdict, VerdictKind::Undecidable);
+        assert_eq!(eval_1t.epistemic_class, EpistemicClass::AdvisoryReview);
+        assert_eq!(eval_1t.outcome, NhstOutcome::OneTailedAmbiguity);
+        assert_eq!(
+            eval_1t.undecidable_reason,
+            UndecidableReason::LocalOneTailedAmbiguity
+        );
+        assert!(!eval_1t.is_decision_error);
+
+        // Without one-tailed context, chi2(1) = 3.834 with p = 0.025 remains a DecisionError.
+        let eval_2t = evaluate_nhst(
+            &NhstClaimInput {
+                stat_kind: NhstStatKind::Chi2,
+                stat: num(3834, -3, -3),
+                df1: Some(num(1, 0, 0)),
+                df2: None,
+                p_reported: num(25, -3, -3),
+                context_flags: 0,
+            },
+            &cfg,
+        );
+        assert_eq!(eval_2t.verdict, VerdictKind::Inconsistent);
+        assert_eq!(
+            eval_2t.epistemic_class,
+            EpistemicClass::ExactMathImpossibility
+        );
+        assert_eq!(eval_2t.outcome, NhstOutcome::DecisionError);
+
+        // Higher df (df = 2) with one-tailed context must NOT accept p / 2.
+        let eval_df2 = evaluate_nhst(
+            &NhstClaimInput {
+                stat_kind: NhstStatKind::Chi2,
+                stat: num(5991, -3, -3), // two-sided p(df=2) ~= 0.0500
+                df1: Some(num(2, 0, 0)),
+                df2: None,
+                p_reported: num(25, -3, -3),
+                context_flags: NHST_CTX_ONE_TAILED,
+            },
+            &cfg,
+        );
+        assert_eq!(eval_df2.verdict, VerdictKind::Inconsistent);
+        assert_eq!(
+            eval_df2.epistemic_class,
+            EpistemicClass::ExactMathImpossibility
+        );
+    }
 }

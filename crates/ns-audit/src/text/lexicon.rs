@@ -1148,6 +1148,14 @@ impl IclacRegistry {
                         continue;
                     }
                 }
+                if looks_like_gas_or_chemical_symbol(
+                    &blk.raw_text,
+                    &entry.exact_name,
+                    raw_toks[first_tok].start,
+                    raw_toks[last_tok].end,
+                ) {
+                    continue;
+                }
 
                 // Tight token-window cell-culture context gating
                 let has_context = if is_ambiguous {
@@ -1311,6 +1319,42 @@ fn is_mostly_all_caps(window: &[RawCaseToken]) -> bool {
         }
     }
     alpha_tokens >= 4 && all_caps_tokens * 4 >= alpha_tokens * 3
+}
+
+fn looks_like_gas_or_chemical_symbol(
+    raw_text: &str,
+    exact_name: &str,
+    match_start: usize,
+    match_end: usize,
+) -> bool {
+    if exact_name.len() > 2 || !exact_name.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    if let Some(after) = raw_text.get(match_end..)
+        && after
+            .trim_start_matches([' ', '\t', '\u{00A0}'])
+            .chars()
+            .next()
+            .is_some_and(|c| {
+                c.is_ascii_digit()
+                    || matches!(
+                        c,
+                        '\u{2080}'..='\u{2089}'
+                            | '\u{00B2}'
+                            | '\u{00B3}'
+                            | '\u{00B9}'
+                            | '\u{2070}'..='\u{2079}'
+                    )
+            })
+    {
+        return true;
+    }
+    if let Some(before) = raw_text.get(..match_start)
+        && before.trim_end_matches([' ', '\t', '\u{00A0}']).ends_with('%')
+    {
+        return true;
+    }
+    false
 }
 
 fn looks_like_data_size(toks: &[RawCaseToken], first_tok: usize, last_tok: usize) -> bool {

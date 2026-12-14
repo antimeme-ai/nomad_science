@@ -1013,6 +1013,12 @@ fn parse_nhst_value(
     num.comparator = comp as u8;
     cur.pos += num_len;
 
+    // Reject range expressions like `r = 0.52–0.88`, `r = 0.52-0.88`, or `p = 0.01–0.04`
+    // where the value token is immediately followed by a dash/hyphen and another numeric token.
+    if is_range_continuation(cur.rest()) {
+        return None;
+    }
+
     if let Some(after_op) = cur
         .rest()
         .strip_prefix('^')
@@ -1026,6 +1032,30 @@ fn parse_nhst_value(
     }
 
     Some((num, 0))
+}
+
+fn is_range_continuation(rest: &str) -> bool {
+    let Some(dash) = rest.chars().next() else {
+        return false;
+    };
+    if !matches!(dash, '-' | '\u{2013}' | '\u{2014}') {
+        return false;
+    }
+    let mut after = &rest[dash.len_utf8()..];
+    while let Some(ch) = after.chars().next() {
+        if matches!(ch, ' ' | '\t' | '\u{00a0}' | '\u{2009}' | '\u{202f}') {
+            after = &after[ch.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+    if let Some(sign) = after.chars().next()
+        && matches!(sign, '-' | '\u{2212}' | '+')
+    {
+        after = &after[sign.len_utf8()..];
+    }
+    let b = after.as_bytes();
+    !b.is_empty() && (b[0].is_ascii_digit() || (b[0] == b'.' && b.len() >= 2 && b[1].is_ascii_digit()))
 }
 
 fn match_ns_token(s: &str) -> Option<usize> {
@@ -1907,4 +1937,45 @@ fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
         search_from = start + needle.len().max(1);
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_correlation_range_expressions() {
+        let cases = [
+            "Correlations were strong (r = 0.52\u{2013}0.88, p < 0.05).",
+            "Correlations were strong (r = 0.52-0.88, p < 0.05).",
+            "Correlations were strong (r = 0.52\u{2014}0.88, p < 0.05).",
+            "Correlations were strong (r = 0.52\u{2013} 0.88, n = 30, p < 0.05).",
+            "Correlations were strong (r(28) = .52\u{2013}.88, p < 0.05).",
+        ];
+        for text in cases {
+            let ext = parse_nhst_claims(text, 0);
+            assert!(
+                !ext.claims
+                    .iter()
+                    .any(|c| c.stat_kind == StatKind::R as u8),
+                "range expression must not emit a single NHST correlation: {text}"
+            );
+        }
+
+        // Single correlation values (positive and negative) must still parse normally.
+        let valid_pos = parse_nhst_claims("r = 0.52, n = 30, p < 0.05", 0);
+        assert!(
+            valid_pos
+                .claims
+                .iter()
+                .any(|c| c.stat_kind == StatKind::R as u8)
+        );
+        let valid_neg = parse_nhst_claims("r = -0.52, n = 30, p < 0.05", 0);
+        assert!(
+            valid_neg
+                .claims
+                .iter()
+                .any(|c| c.stat_kind == StatKind::R as u8)
+        );
+    }
 }

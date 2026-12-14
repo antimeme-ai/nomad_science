@@ -772,3 +772,114 @@ fn push_finding(
         out.push(rec);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use ns_core::flags::BLOCK_KIND_BODY;
+    use ns_core::slab::{
+        BaseSlabInput, BlockRec, DocView, PageRec, SpanRec, decode_base_slab, encode_base_slab,
+    };
+
+    use crate::text::lexicon::{IclacEntryInput, IclacRegistry, LexiconBundle};
+    use crate::text::{
+        DETECTOR_TEXT_ICLAC_CELL_LINE, TextAuditConfig, audit_text_document,
+    };
+
+    fn run_iclac_on_text(body: &str) -> Result<usize, Box<dyn Error>> {
+        let iclac = IclacRegistry::from_entries(&[IclacEntryInput {
+            cvcl_id: 214,
+            name: "CO".to_owned(),
+            is_hela_contaminated: false,
+        }])?;
+        let bundle = LexiconBundle {
+            pps: None,
+            iclac: Some(iclac),
+        };
+        let text_buf = body.as_bytes().to_vec();
+        let input = BaseSlabInput {
+            doc_id: 901,
+            content_blake3: [3u8; 32],
+            text_buf,
+            pages: vec![PageRec {
+                page_idx: 0,
+                span_start: 0,
+                span_end: 1,
+                interval_start: 0,
+                interval_end: 0,
+                page_flags: 0,
+                width_pt: 612.0,
+                height_pt: 792.0,
+                rotation_deg: 0,
+                _reserved: 0,
+            }],
+            blocks: vec![BlockRec {
+                block_id: 0,
+                parent_block_id: u32::MAX,
+                page_idx: 0,
+                byte_start: 0,
+                byte_end: body.len() as u32,
+                bbox: [50.0, 50.0, 550.0, 120.0],
+                block_kind: BLOCK_KIND_BODY,
+                source_enum: 0,
+                _reserved: [0, 0],
+            }],
+            spans: vec![SpanRec {
+                span_id: 0,
+                block_id: 0,
+                page_idx: 0,
+                byte_start: 0,
+                byte_end: body.len() as u32,
+                raw_start: 0,
+                raw_end: body.len() as u32,
+                ocr_start: 0,
+                ocr_end: 0,
+                font_id: 0,
+                rgba: 0x0000_00ff,
+                prov_flags: 0,
+                bbox: [50.0, 50.0, 550.0, 70.0],
+                font_pt: 10.0,
+                render_mode: 0,
+                script_role: 0,
+                _reserved: [0, 0],
+            }],
+            ..BaseSlabInput::default()
+        };
+        let slab = decode_base_slab(&encode_base_slab(&input)?)?;
+        let view = DocView::try_new(&slab, None, None)?;
+        let report = audit_text_document(&view, Some(&bundle), &TextAuditConfig::default());
+        Ok(report
+            .findings
+            .iter()
+            .filter(|f| f.detector_id == DETECTOR_TEXT_ICLAC_CELL_LINE)
+            .count())
+    }
+
+    #[test]
+    fn iclac_short_symbol_skips_gas_concentrations() -> Result<(), Box<dyn Error>> {
+        // Gas concentrations inside cell-culture incubator prose must never FP as cell line "CO".
+        assert_eq!(
+            run_iclac_on_text("Cells were cultured in DMEM with 10% FBS in a 5% CO2 incubator.")?,
+            0
+        );
+        assert_eq!(
+            run_iclac_on_text("Cells were cultured in DMEM with 10% FBS in a 5% CO 2 incubator.")?,
+            0
+        );
+        assert_eq!(
+            run_iclac_on_text("Cells were cultured in DMEM with 10% FBS in a 5% CO\u{2082} incubator.")?,
+            0
+        );
+        assert_eq!(
+            run_iclac_on_text("Cells were cultured in DMEM with CO 2 at 37 C in an incubator.")?,
+            0
+        );
+        // Positive control: genuine "CO" cell line mention in cell-culture context still fires.
+        assert_eq!(
+            run_iclac_on_text("The CO cell line was cultured in DMEM supplemented with 10% FBS.")?,
+            1
+        );
+        Ok(())
+    }
+}

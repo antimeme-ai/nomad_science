@@ -146,6 +146,8 @@ fn oracle_hostile_output_escaping_markdown_and_json() {
             nhst_checked: 1,
             refs_checked: 0,
             vector_checked: 0,
+            rasters_analyzed: 0,
+            corpus_reuse_findings: 0,
             prng_columns_checked: 0,
             xlsx_sheets_checked: 0,
             elapsed_ms: 42,
@@ -1270,11 +1272,11 @@ fn oracle_parallel_multifile_determinism_eight_files_bit_identical_order() {
         }
     }
 
-    // Verify all Wave 4 DetectorIds have explicit human-readable names in format::detector_name
+    // Verify all locked DetectorIds have explicit human-readable names in format::detector_name
     for id in [
         100, 101, 102, 103, 200, 201, 202, 203, 204, 205, 206, 207, 208, 300, 301, 302, 303, 304,
         305, 400, 401, 402, 410, 411, 412, 413, 500, 501, 502, 503, 504, 505, 506, 507, 508, 600,
-        601, 602,
+        601, 602, 603, 604, 605, 606, 700, 701, 702, 703, 704, 705, 706,
     ] {
         assert_ne!(
             detector_name(DetectorId(id)),
@@ -1672,4 +1674,356 @@ fn oracle_carlisle_observational_and_rct_outcome_table2_zero_findings() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// Pure-Rust RFC-1950 Zlib STORE Encoder & Synthetic Raster PDF Builder
+// ============================================================================
+
+fn zlib_store_compress(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + 16);
+    // Standard zlib header: CM=8 (DEFLATE), CINFO=7 (32K window), FCHECK satisfies % 31 == 0.
+    out.push(0x78);
+    out.push(0x01);
+
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let chunk_len = (raw.len() - pos).min(65_535);
+        let is_final = pos + chunk_len >= raw.len();
+        out.push(u8::from(is_final)); // BFINAL | BTYPE=00 (stored)
+        let len_u16 = chunk_len as u16;
+        out.extend_from_slice(&len_u16.to_le_bytes());
+        out.extend_from_slice(&(!len_u16).to_le_bytes());
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len;
+    }
+
+    // Adler-32 trailer (big-endian)
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in raw {
+        s1 = (s1 + u32::from(b)) % 65_521;
+        s2 = (s2 + s1) % 65_521;
+    }
+    let adler = (s2 << 16) | s1;
+    out.extend_from_slice(&adler.to_be_bytes());
+    out
+}
+
+fn generate_noisy_micrograph_64x64_rgb() -> Vec<u8> {
+    let mut rgb = Vec::with_capacity(64 * 64 * 3);
+    let mut rng: u32 = 0x9E37_79B9;
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let n1 = (rng >> 24) as i32;
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let n2 = (rng >> 24) as i32;
+            // Rich multi-frequency texture + diagonal gradient so photo_like and high-pass NCC are strong.
+            let struct_val = (((x * 3 + y * 2) as i32) + ((x ^ y) as i32 * 2)) % 180;
+            let r = ((struct_val + n1) / 2).clamp(24, 236) as u8;
+            let g = ((struct_val + n2) / 2).clamp(24, 236) as u8;
+            let b = ((struct_val + ((n1 + n2) / 2)) / 2).clamp(24, 236) as u8;
+            rgb.extend_from_slice(&[r, g, b]);
+        }
+    }
+    rgb
+}
+
+fn mirror_rgb_horizontal(rgb: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let mut out = vec![0u8; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let src = (y * w + (w - 1 - x)) * 3;
+            let dst = (y * w + x) * 3;
+            out[dst..dst + 3].copy_from_slice(&rgb[src..src + 3]);
+        }
+    }
+    out
+}
+
+fn build_raster_pdf_with_rgb64(title_line: &str, rgb64: &[u8]) -> Vec<u8> {
+    let flate_stream = zlib_store_compress(rgb64);
+    let content = format!(
+        "BT /F1 12 Tf 50 700 Td ({title_line}) Tj ET\n\
+         q 200 0 0 200 72 400 cm /Im1 Do Q\n"
+    );
+
+    let mut objects: Vec<(u32, Vec<u8>)> = Vec::new();
+    objects.push((1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()));
+    objects.push((2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()));
+    objects.push((
+        3,
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /Font << /F1 5 0 R >> /XObject << /Im1 4 0 R >> >> /Contents 6 0 R >>"
+            .to_vec(),
+    ));
+
+    let mut o4 = format!(
+        "<< /Type /XObject /Subtype /Image /Width 64 /Height 64 \
+         /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
+        flate_stream.len()
+    )
+    .into_bytes();
+    o4.extend_from_slice(&flate_stream);
+    o4.extend_from_slice(b"\nendstream");
+    objects.push((4, o4));
+
+    objects.push((
+        5,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ));
+
+    let mut o6 = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+    o6.extend_from_slice(content.as_bytes());
+    o6.extend_from_slice(b"\nendstream");
+    objects.push((6, o6));
+
+    let mut out = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
+    let max_id = objects.iter().map(|(id, _)| *id).max().unwrap_or(0);
+    let mut offsets = vec![0usize; (max_id + 1) as usize];
+    for (id, body) in &objects {
+        offsets[*id as usize] = out.len();
+        out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref_pos = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", max_id + 1).as_bytes());
+    for off in offsets.iter().skip(1) {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+            max_id + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+// ============================================================================
+// Oracle 15: End-to-End Cross-Paper Mirrored Raster Panel Duplication (700) + Warm Replay
+// ============================================================================
+
+#[test]
+fn oracle_cross_paper_mirrored_raster_panel_duplication_and_warm_replay()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = unique_temp_dir("grand_mal_raster_reuse")?;
+    let inputs_dir = dir.join("papers");
+    let store_dir = dir.join("store");
+    fs::create_dir_all(&inputs_dir)?;
+
+    let img_a = generate_noisy_micrograph_64x64_rgb();
+    let img_b = mirror_rgb_horizontal(&img_a, 64, 64);
+
+    let pdf_a = build_raster_pdf_with_rgb64(
+        "Marine Diatom Frustule Microstructure and Silicate Deposition Across Pelagic Zones",
+        &img_a,
+    );
+    let pdf_b = build_raster_pdf_with_rgb64(
+        "Ceramic Matrix Composite Fracture Toughness Under High Temperature Thermal Cycling",
+        &img_b,
+    );
+    fs::write(inputs_dir.join("paper_a.pdf"), &pdf_a)?;
+    fs::write(inputs_dir.join("paper_b.pdf"), &pdf_b)?;
+
+    let nomad_bin = env!("CARGO_BIN_EXE_nomad");
+    let store_str = store_dir.to_str().ok_or("non-utf8 store path")?;
+    let inputs_str = inputs_dir.to_str().ok_or("non-utf8 inputs path")?;
+
+    // 1. Cold scan (JSON)
+    let cold_out = Command::new(nomad_bin)
+        .args([
+            "scan",
+            "--out-dir",
+            store_str,
+            "--format",
+            "json",
+            inputs_str,
+        ])
+        .output()?;
+    assert!(
+        cold_out.status.success(),
+        "cold raster scan failed: stderr={}",
+        String::from_utf8_lossy(&cold_out.stderr)
+    );
+
+    let cold_json: serde_json::Value = serde_json::from_slice(&cold_out.stdout)?;
+    assert_eq!(cold_json["telemetry"]["docs_scanned"], 2);
+    assert!(
+        cold_json["telemetry"]["rasters_analyzed"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 2,
+        "expected rasters_analyzed >= 2: {cold_json}"
+    );
+    assert!(
+        cold_json["telemetry"]["corpus_reuse_findings"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "expected corpus_reuse_findings >= 1: {cold_json}"
+    );
+
+    let cold_findings = cold_json["findings"]
+        .as_array()
+        .ok_or("findings must be array")?;
+    let panel_hit = cold_findings.iter().find(|f| {
+        f["detector_id"].as_u64() == Some(700)
+            && f["detector_name"].as_str() == Some("raster_panel_duplication")
+            && f["scope_kind"].as_str() == Some("Collection")
+            && f["epistemic_class"].as_u64() == Some(6)
+            && f["verdict_name"].as_str() == Some("Inconsistent")
+    });
+    assert!(
+        panel_hit.is_some(),
+        "expected cross-paper DETECTOR_RASTER_PANEL_DUPLICATION (700) with ScopeKind::Collection: {cold_findings:?}"
+    );
+    if let Some(hit) = panel_hit {
+        let lbl = hit["doc_label"].as_str().unwrap_or("");
+        assert!(
+            lbl.contains("<->") && lbl.contains("paper_a.pdf") && lbl.contains("paper_b.pdf"),
+            "expected pair doc_label containing both filenames: {lbl:?}"
+        );
+        let summary = hit["summary"].as_str().unwrap_or("");
+        assert!(
+            summary.contains("flipH"),
+            "expected horizontally mirrored transform in summary: {summary:?}"
+        );
+    }
+
+    // 2. Warm replay against the same --out-dir must produce bit-identical raster & corpus findings
+    let warm_out = Command::new(nomad_bin)
+        .args([
+            "scan",
+            "--out-dir",
+            store_str,
+            "--format",
+            "json",
+            inputs_str,
+        ])
+        .output()?;
+    assert!(
+        warm_out.status.success(),
+        "warm raster scan failed: stderr={}",
+        String::from_utf8_lossy(&warm_out.stderr)
+    );
+    let warm_json: serde_json::Value = serde_json::from_slice(&warm_out.stdout)?;
+    assert_eq!(warm_json["telemetry"]["docs_warm_replayed"], 2);
+    assert_eq!(
+        warm_json["telemetry"]["rasters_analyzed"],
+        cold_json["telemetry"]["rasters_analyzed"]
+    );
+    assert_eq!(
+        warm_json["telemetry"]["corpus_reuse_findings"],
+        cold_json["telemetry"]["corpus_reuse_findings"]
+    );
+
+    let cold_ids: Vec<&str> = cold_findings
+        .iter()
+        .filter_map(|f| f["finding_id"].as_str())
+        .collect();
+    let warm_ids: Vec<&str> = warm_json["findings"]
+        .as_array()
+        .ok_or("warm findings array")?
+        .iter()
+        .filter_map(|f| f["finding_id"].as_str())
+        .collect();
+    assert_eq!(
+        cold_ids, warm_ids,
+        "warm PDF replay must emit bit-identical FindingIds including raster & corpus reuse"
+    );
+
+    // 3. Markdown rendering of ScopeKind::Collection findings + new telemetry rows
+    let md_out = Command::new(nomad_bin)
+        .args([
+            "scan",
+            "--out-dir",
+            store_str,
+            "--format",
+            "md",
+            inputs_str,
+        ])
+        .output()?;
+    assert!(md_out.status.success());
+    let md_text = String::from_utf8_lossy(&md_out.stdout);
+    assert!(md_text.contains("`rasters_analyzed`"));
+    assert!(md_text.contains("`corpus_reuse_findings`"));
+    assert!(md_text.contains("`raster_panel_duplication`"));
+    assert!(md_text.contains("paper_a.pdf") && md_text.contains("paper_b.pdf"));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+// ============================================================================
+// Oracle 16: `--no-raster` Skips Raster Decoding & Image Forensics Cleanly
+// ============================================================================
+
+#[test]
+fn oracle_no_raster_flag_skips_raster_decoding_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = unique_temp_dir("grand_mal_no_raster")?;
+    let inputs_dir = dir.join("papers");
+    let store_dir = dir.join("store");
+    fs::create_dir_all(&inputs_dir)?;
+
+    let img_a = generate_noisy_micrograph_64x64_rgb();
+    let img_b = mirror_rgb_horizontal(&img_a, 64, 64);
+
+    fs::write(
+        inputs_dir.join("paper_a.pdf"),
+        build_raster_pdf_with_rgb64(
+            "Marine Diatom Frustule Microstructure and Silicate Deposition Across Pelagic Zones",
+            &img_a,
+        ),
+    )?;
+    fs::write(
+        inputs_dir.join("paper_b.pdf"),
+        build_raster_pdf_with_rgb64(
+            "Ceramic Matrix Composite Fracture Toughness Under High Temperature Thermal Cycling",
+            &img_b,
+        ),
+    )?;
+
+    let nomad_bin = env!("CARGO_BIN_EXE_nomad");
+    let store_str = store_dir.to_str().ok_or("non-utf8 store path")?;
+    let inputs_str = inputs_dir.to_str().ok_or("non-utf8 inputs path")?;
+
+    let out = Command::new(nomad_bin)
+        .args([
+            "scan",
+            "--out-dir",
+            store_str,
+            "--format",
+            "json",
+            "--no-raster",
+            inputs_str,
+        ])
+        .output()?;
+    assert!(
+        out.status.success(),
+        "--no-raster scan failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(parsed["telemetry"]["docs_scanned"], 2);
+    assert_eq!(
+        parsed["telemetry"]["rasters_analyzed"], 0,
+        "--no-raster must skip all raster decoding: {parsed}"
+    );
+    let findings = parsed["findings"]
+        .as_array()
+        .ok_or("findings must be array")?;
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f["detector_id"].as_u64().is_some_and(|id| (700..=705).contains(&id))),
+        "--no-raster must emit 0 raster findings (700..=705): {findings:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
 }

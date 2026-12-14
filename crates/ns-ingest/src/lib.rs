@@ -8,5 +8,6 @@ pub mod num_tokenizer;
 pub mod pdf_stream;
 pub mod phantom_lint;
 pub mod quoted_spans;
+pub mod raster_extract;
 pub mod ref_splitter;
 pub mod table_binder;

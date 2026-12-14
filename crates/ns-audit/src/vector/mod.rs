@@ -7,6 +7,7 @@
 //! at `AdvisoryReview`.
 
 pub mod profiles;
+pub mod reuse_and_charts;
 pub mod spectra;
 
 use std::collections::{HashMap, HashSet};
@@ -22,16 +23,25 @@ use crate::vector::profiles::{
     PRIM_CUBIC, PRIM_LINE, PRIM_MARKER_XOBJ, PRIM_PATH, PRIM_RECT, ProfileVerificationStatus,
     analyze_provenance_with_buckets, bucket_prims_by_page, is_chromatic_rgb, unpack_rgba,
 };
+use crate::vector::reuse_and_charts::{
+    VectorCurveSignature, VectorScatterSignature, extract_panel_curve_signatures,
+    extract_panel_scatter_signatures, find_within_doc_curve_reuse, find_within_doc_scatter_reuse,
+    scan_panel_bar_height_mismatches, scan_panel_errorbar_anomalies,
+};
 use crate::vector::spectra::{
     collect_panel_local_safe_text_lower, has_spectroscopy_cues, scan_panel_spectrum_beziers,
 };
 
-/// Locked numeric `DetectorId`s for `ns-audit::vector` (600..=602).
+/// Locked numeric `DetectorId`s for `ns-audit::vector` (600..=606).
 pub const DETECTOR_VECTOR_BIMODAL_MARKER: DetectorId = DetectorId(600);
 pub const DETECTOR_VECTOR_INTERIOR_OCCLUSION: DetectorId = DetectorId(601);
 pub const DETECTOR_VECTOR_SPECTRUM_BEZIER: DetectorId = DetectorId(602);
+pub const DETECTOR_VECTOR_CURVE_REUSE: DetectorId = DetectorId(603);
+pub const DETECTOR_VECTOR_SCATTER_REUSE: DetectorId = DetectorId(604);
+pub const DETECTOR_VECTOR_ERRORBAR_ANOMALY: DetectorId = DetectorId(605);
+pub const DETECTOR_VECTOR_BAR_HEIGHT_MISMATCH: DetectorId = DetectorId(606);
 
-const SPATIAL_CELL_PT: f32 = 16.0;
+pub(crate) const SPATIAL_CELL_PT: f32 = 16.0;
 const MAX_GRID_CELLS_PER_ITEM: usize = 256;
 
 /// Configuration parameters for `audit_vector_document`.
@@ -74,12 +84,14 @@ pub struct VectorAuditReport {
     pub is_illustrator_resaved: bool,
     pub is_redistilled_or_rasterized: bool,
     pub metadata_stripped: bool,
+    pub curve_signatures: Vec<VectorCurveSignature>,
+    pub scatter_signatures: Vec<VectorScatterSignature>,
     pub findings: Vec<FindingRecord>,
 }
 
 /// Uniform spatial hash grid (`16 pt` cells) guaranteeing linear-time neighborhood queries
 /// on dense scatter plots and heatmaps.
-struct SpatialGrid {
+pub(crate) struct SpatialGrid {
     cell_size: f32,
     cells: HashMap<(i32, i32), Vec<usize>>,
     large_items: Vec<usize>,
@@ -205,7 +217,7 @@ pub(crate) fn expand_bbox(b: [f32; 4], pad: f32) -> [f32; 4] {
 }
 
 #[inline]
-fn bbox_intersection_area(a: [f32; 4], b: [f32; 4]) -> f32 {
+pub(crate) fn bbox_intersection_area(a: [f32; 4], b: [f32; 4]) -> f32 {
     let ix = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
     let iy = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
     ix * iy
@@ -229,12 +241,12 @@ fn is_unstroked_or_white_stroked(rgba_stroke: u32) -> bool {
 }
 
 #[inline]
-fn has_visible_nonwhite_stroke(rgba_stroke: u32) -> bool {
+pub(crate) fn has_visible_nonwhite_stroke(rgba_stroke: u32) -> bool {
     !is_unstroked_or_white_stroked(rgba_stroke)
 }
 
 #[inline]
-fn is_opaque_white_fill(rgba_fill: u32) -> bool {
+pub(crate) fn is_opaque_white_fill(rgba_fill: u32) -> bool {
     if rgba_fill == 0 {
         return false;
     }
@@ -260,7 +272,7 @@ fn rgb_close(a: [u8; 3], b: [u8; 3], tol: u8) -> bool {
     a[0].abs_diff(b[0]) <= tol && a[1].abs_diff(b[1]) <= tol && a[2].abs_diff(b[2]) <= tol
 }
 
-fn has_nonempty_span_in_bbox(base: &BaseSlab, page_idx: u32, query: [f32; 4]) -> bool {
+pub(crate) fn has_nonempty_span_in_bbox(base: &BaseSlab, page_idx: u32, query: [f32; 4]) -> bool {
     let spans = base.spans();
     let text_buf = base.text_buf();
     for sid in base.query_spans_in_bbox(page_idx, query) {
@@ -1081,6 +1093,9 @@ pub fn audit_vector_document(view: &DocView<'_>, cfg: &VectorAuditConfig) -> Vec
 
     let mut findings = Vec::new();
     let mut seen_finding_ids: HashSet<FindingId> = HashSet::new();
+    let mut curve_signatures: Vec<VectorCurveSignature> = Vec::new();
+    let mut scatter_signatures: Vec<VectorScatterSignature> = Vec::new();
+    let doc_id = base.doc_id();
 
     if !prims.is_empty() {
         let safe_span_set: HashSet<u32> = view.safe_body_spans().into_iter().collect();
@@ -1133,8 +1148,48 @@ pub fn audit_vector_document(view: &DocView<'_>, cfg: &VectorAuditConfig) -> Vec
                             findings.push(f);
                         }
                     }
+                    scatter_signatures.extend(extract_panel_scatter_signatures(
+                        base,
+                        page_idx,
+                        panel_bbox,
+                        page_prims,
+                        &legend_boxes,
+                    ));
+                    for f in scan_panel_errorbar_anomalies(
+                        base,
+                        &safe_span_set,
+                        cfg.run_id,
+                        page_idx,
+                        panel_bbox,
+                        page_prims,
+                        &legend_boxes,
+                    ) {
+                        if seen_finding_ids.insert(f.finding_id) {
+                            findings.push(f);
+                        }
+                    }
+                    for f in scan_panel_bar_height_mismatches(
+                        base,
+                        &safe_span_set,
+                        cfg.run_id,
+                        page_idx,
+                        panel_bbox,
+                        page_prims,
+                        &legend_boxes,
+                    ) {
+                        if seen_finding_ids.insert(f.finding_id) {
+                            findings.push(f);
+                        }
+                    }
                 }
                 if panel.has_cartesian_ticks_or_xobj || panel.has_spectroscopy_frame {
+                    curve_signatures.extend(extract_panel_curve_signatures(
+                        doc_id,
+                        page_idx,
+                        panel_bbox,
+                        page_prims,
+                        &legend_boxes,
+                    ));
                     for f in scan_panel_spectrum_beziers(
                         view,
                         &safe_span_set,
@@ -1150,6 +1205,17 @@ pub fn audit_vector_document(view: &DocView<'_>, cfg: &VectorAuditConfig) -> Vec
                         }
                     }
                 }
+            }
+        }
+
+        for f in find_within_doc_curve_reuse(doc_id, cfg.run_id, &curve_signatures) {
+            if seen_finding_ids.insert(f.finding_id) {
+                findings.push(f);
+            }
+        }
+        for f in find_within_doc_scatter_reuse(doc_id, cfg.run_id, &scatter_signatures) {
+            if seen_finding_ids.insert(f.finding_id) {
+                findings.push(f);
             }
         }
     }
@@ -1182,6 +1248,8 @@ pub fn audit_vector_document(view: &DocView<'_>, cfg: &VectorAuditConfig) -> Vec
         is_illustrator_resaved: prov.is_illustrator_resaved,
         is_redistilled_or_rasterized: prov.is_redistilled_or_rasterized,
         metadata_stripped: prov.metadata_stripped,
+        curve_signatures,
+        scatter_signatures,
         findings,
     }
 }
