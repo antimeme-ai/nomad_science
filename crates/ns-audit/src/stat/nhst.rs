@@ -1114,20 +1114,48 @@ pub fn evaluate_nhst(input: &NhstClaimInput, cfg: &NhstConfig) -> NhstEvaluation
         }
     }
 
-    // Gate 3: Local one-tailed check (`[p_min / 2, p_max / 2]` for symmetric two-tailed Z/t/r)
-    if (input.context_flags & NHST_CTX_ONE_TAILED) != 0
-        && matches!(
-            input.stat_kind,
-            NhstStatKind::Z | NhstStatKind::T | NhstStatKind::R
-        )
+    // Gate 3: One-tailed check (`[p_min / 2, p_max / 2]` for symmetric two-tailed Z/t/r,
+    // plus opposite-tail `[1 - p_max / 2, 1 - p_min / 2]` for negative signed Z/t under
+    // `alternative = 'greater'`, e.g. `t(8.5) = -0.42, p = 0.66`).
+    // - With local `NHST_CTX_ONE_TAILED` cue -> `Undecidable(LocalOneTailedAmbiguity)` (`AdvisoryReview`).
+    // - Without local cue on `Z`/`T` -> `Inconsistent` (`OneTailedAmbiguity`, strictly `AdvisoryReview`,
+    //   NEVER auto-public `ExactMathImpossibility`!).
+    let has_one_tailed_ctx = (input.context_flags & NHST_CTX_ONE_TAILED) != 0;
+    if matches!(
+        input.stat_kind,
+        NhstStatKind::Z | NhstStatKind::T | NhstStatKind::R
+    ) && (has_one_tailed_ctx || matches!(input.stat_kind, NhstStatKind::Z | NhstStatKind::T))
     {
-        let (matches_1t, _) =
+        let (matches_1t_same, _) =
             matches_reported_p(0.5 * p_min, 0.5 * p_max, rep_lo, rep_hi, cmp, alpha);
-        if matches_1t {
+        let matches_1t_opp = matches!(input.stat_kind, NhstStatKind::Z | NhstStatKind::T)
+            && input.stat.mantissa_i128() < 0
+            && rep_hi > 0.5
+            && matches_reported_p(
+                (1.0 - 0.5 * p_max).clamp(0.0, 1.0),
+                (1.0 - 0.5 * p_min).clamp(0.0, 1.0),
+                rep_lo,
+                rep_hi,
+                cmp,
+                alpha,
+            )
+            .0;
+        if matches_1t_same || matches_1t_opp {
+            if has_one_tailed_ctx {
+                return NhstEvaluation {
+                    verdict: VerdictKind::Undecidable,
+                    epistemic_class: EpistemicClass::AdvisoryReview,
+                    undecidable_reason: UndecidableReason::LocalOneTailedAmbiguity,
+                    outcome: NhstOutcome::OneTailedAmbiguity,
+                    p_interval: (p_min, p_max),
+                    p_reported_interval: (rep_lo, rep_hi),
+                    is_decision_error: false,
+                };
+            }
             return NhstEvaluation {
-                verdict: VerdictKind::Undecidable,
+                verdict: VerdictKind::Inconsistent,
                 epistemic_class: EpistemicClass::AdvisoryReview,
-                undecidable_reason: UndecidableReason::LocalOneTailedAmbiguity,
+                undecidable_reason: UndecidableReason::None,
                 outcome: NhstOutcome::OneTailedAmbiguity,
                 p_interval: (p_min, p_max),
                 p_reported_interval: (rep_lo, rep_hi),

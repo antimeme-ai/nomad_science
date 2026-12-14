@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use ns_core::ids::DocId;
+use ns_core::ids::{DetectorId, DocId};
 use ns_core::verdict::{EpistemicClass, FindingRecord, UndecidableReason, VerdictKind};
 use serde::Serialize;
 
@@ -22,9 +22,58 @@ pub struct DetectorTelemetry {
     pub tables_bound: u64,
     pub nhst_checked: u64,
     pub refs_checked: u64,
+    pub vector_checked: u64,
+    pub prng_columns_checked: u64,
+    pub xlsx_sheets_checked: u64,
     pub elapsed_ms: u64,
     pub undecidable_counts: BTreeMap<String, u64>,
     pub findings_by_class: BTreeMap<u8, u64>,
+}
+
+/// Canonical human-readable name for a locked numeric [`DetectorId`].
+#[must_use]
+pub const fn detector_name(id: DetectorId) -> &'static str {
+    match id.0 {
+        100 => "phantom_lint",
+        101 => "phantom_prompt_injection",
+        102 => "cmap_digit_tamper",
+        103 => "cmap_broken",
+        200 => "text_empty",
+        201 => "text_homoglyph",
+        202 => "text_tortured_phrase",
+        203 => "text_llm_leak",
+        204 => "text_iclac_cell_line",
+        205 => "text_scislop_orphan",
+        206 => "text_scislop_redundancy",
+        207 => "text_scislop_citation_isolation",
+        208 => "text_bidi_obfuscation",
+        300 => "ref_retraction",
+        301 => "ref_hijacked_venue",
+        302 => "ref_phantom_single",
+        303 => "ref_identifier_hijack",
+        304 => "ref_paper_phantom_high",
+        305 => "ref_sneaked_m2",
+        400 => "stat_nhst",
+        401 => "stat_table_expander",
+        402 => "stat_sem_cr_ave",
+        410 => "stat_port_corr_matrix",
+        411 => "stat_summary_anova",
+        412 => "stat_carlisle_stouffer",
+        413 => "stat_terminal_digit_chi2",
+        500 => "prng_seed_match",
+        501 => "prng_chained_offset",
+        502 => "prng_lattice_msvcrt15",
+        503 => "prng_lattice_vba24",
+        504 => "xlsx_calc_chain",
+        505 => "xlsx_hidden_sheet",
+        506 => "xlsx_volatile_rand",
+        507 => "xlsx_precision_mask",
+        508 => "xlsx_archive_error",
+        600 => "vector_bimodal_marker",
+        601 => "vector_interior_occlusion",
+        602 => "vector_spectrum_bezier",
+        _ => "unknown_detector",
+    }
 }
 
 /// Display projection of a `FindingRecord` paired with human-readable labels for report rendering.
@@ -357,6 +406,21 @@ pub fn render_markdown(report: &ScanReport, public_only: bool) -> String {
         "| `refs_checked` | {} |",
         report.telemetry.refs_checked
     );
+    let _ = writeln!(
+        out,
+        "| `vector_checked` | {} |",
+        report.telemetry.vector_checked
+    );
+    let _ = writeln!(
+        out,
+        "| `prng_columns_checked` | {} |",
+        report.telemetry.prng_columns_checked
+    );
+    let _ = writeln!(
+        out,
+        "| `xlsx_sheets_checked` | {} |",
+        report.telemetry.xlsx_sheets_checked
+    );
     let _ = writeln!(out, "| `elapsed_ms` | {} |\n", report.telemetry.elapsed_ms);
 
     // Findings by epistemic class (computed over emitted findings when public_only, else telemetry)
@@ -464,6 +528,9 @@ struct JsonTelemetry {
     tables_bound: u64,
     nhst_checked: u64,
     refs_checked: u64,
+    vector_checked: u64,
+    prng_columns_checked: u64,
+    xlsx_sheets_checked: u64,
     elapsed_ms: u64,
     undecidable_counts: BTreeMap<String, u64>,
     findings_by_class: BTreeMap<u8, u64>,
@@ -561,6 +628,9 @@ pub fn render_json(report: &ScanReport, public_only: bool) -> Result<String, ser
             tables_bound: report.telemetry.tables_bound,
             nhst_checked: report.telemetry.nhst_checked,
             refs_checked: report.telemetry.refs_checked,
+            vector_checked: report.telemetry.vector_checked,
+            prng_columns_checked: report.telemetry.prng_columns_checked,
+            xlsx_sheets_checked: report.telemetry.xlsx_sheets_checked,
             elapsed_ms: report.telemetry.elapsed_ms,
             undecidable_counts,
             findings_by_class,

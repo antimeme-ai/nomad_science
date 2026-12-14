@@ -1743,3 +1743,106 @@ fn oracle_cross_crate_ns_ingest_to_ns_audit_nhst() -> Result<(), Box<dyn Error>>
 
     Ok(())
 }
+
+#[test]
+fn oracle_undisclosed_one_tailed_skarlinski_downgraded_to_advisory_review()
+-> Result<(), Box<dyn Error>> {
+    let cfg = NhstConfig::default();
+
+    // 1. Skarlinski 2024 undisclosed one-tailed positive t:
+    //    t(8.6) = 3.49 has two-tailed p ~= 0.00729, one-tailed p ~= 0.00365 -> reported p = 0.0036.
+    //    Without local NHST_CTX_ONE_TAILED cue, MUST emit OneTailedAmbiguity strictly capped at
+    //    EpistemicClass::AdvisoryReview (NEVER auto-public Class 1 ExactMathImpossibility!).
+    let ev_pos_1t = evaluate_nhst(
+        &NhstClaimInput {
+            stat_kind: NhstStatKind::T,
+            stat: num(349, -2, -2),
+            df1: Some(num(86, -1, -1)),
+            df2: None,
+            p_reported: num(36, -4, -4),
+            context_flags: 0,
+        },
+        &cfg,
+    );
+    assert_eq!(ev_pos_1t.verdict, VerdictKind::Inconsistent);
+    assert_eq!(ev_pos_1t.outcome, NhstOutcome::OneTailedAmbiguity);
+    assert_eq!(ev_pos_1t.epistemic_class, EpistemicClass::AdvisoryReview);
+    assert_eq!(ev_pos_1t.undecidable_reason, UndecidableReason::None);
+    let rec_pos = ev_pos_1t.to_finding_record(
+        DocId(901),
+        RunId(1),
+        DetectorId(400),
+        1,
+        0,
+        [0.0; 4],
+        SourceChannel::TextBuf,
+        0,
+        10,
+    )?;
+    assert!(!rec_pos.is_public_eligible());
+
+    // 2. Skarlinski 2024 undisclosed one-tailed negative t under `alternative = 'greater'`:
+    //    t(8.5) = -0.42 has two-tailed p ~= 0.6848, upper-tail P(T >= -0.42) = 1 - p/2 ~= 0.6576 -> p = 0.66.
+    //    MUST downgrade to AdvisoryReview(OneTailedAmbiguity) and NEVER auto-public!
+    let ev_neg_1t = evaluate_nhst(
+        &NhstClaimInput {
+            stat_kind: NhstStatKind::T,
+            stat: num(-42, -2, -2),
+            df1: Some(num(85, -1, -1)),
+            df2: None,
+            p_reported: num(66, -2, -2),
+            context_flags: 0,
+        },
+        &cfg,
+    );
+    assert_eq!(ev_neg_1t.verdict, VerdictKind::Inconsistent);
+    assert_eq!(ev_neg_1t.outcome, NhstOutcome::OneTailedAmbiguity);
+    assert_eq!(ev_neg_1t.epistemic_class, EpistemicClass::AdvisoryReview);
+    assert_eq!(ev_neg_1t.undecidable_reason, UndecidableReason::None);
+    let rec_neg = ev_neg_1t.to_finding_record(
+        DocId(902),
+        RunId(1),
+        DetectorId(400),
+        2,
+        0,
+        [0.0; 4],
+        SourceChannel::TextBuf,
+        0,
+        10,
+    )?;
+    assert!(!rec_neg.is_public_eligible());
+
+    // 3. Genuine impossibility failing BOTH two-tailed (0.158) AND one-tailed (0.079):
+    //    t(28) = 1.45, p = 0.012 MUST remain Class 1 ExactMathImpossibility (public-eligible!).
+    let ev_genuine = evaluate_nhst(
+        &NhstClaimInput {
+            stat_kind: NhstStatKind::T,
+            stat: num(145, -2, -2),
+            df1: Some(num(28, 0, 0)),
+            df2: None,
+            p_reported: num(12, -3, -3),
+            context_flags: 0,
+        },
+        &cfg,
+    );
+    assert_eq!(ev_genuine.verdict, VerdictKind::Inconsistent);
+    assert_eq!(ev_genuine.outcome, NhstOutcome::DecisionError);
+    assert_eq!(
+        ev_genuine.epistemic_class,
+        EpistemicClass::ExactMathImpossibility
+    );
+    let rec_gen = ev_genuine.to_finding_record(
+        DocId(903),
+        RunId(1),
+        DetectorId(400),
+        3,
+        0,
+        [0.0; 4],
+        SourceChannel::TextBuf,
+        0,
+        10,
+    )?;
+    assert!(rec_gen.is_public_eligible());
+
+    Ok(())
+}

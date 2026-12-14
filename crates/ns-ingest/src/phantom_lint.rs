@@ -612,13 +612,24 @@ pub fn audit_document_visibility(
             hidden_reason.get_or_insert("soft_mask");
         }
 
-        // 7. Tiny font size
+        // 7. Tiny font size (use effective rendered size so Type3/dvips `Tf=1` with scaled FontMatrix
+        //    and normal 8–10 pt rendered glyphs never false-positive, while 0.4 pt tiny text still fires)
         if !si.is_glyphless_actual_text {
-            if si.font_pt < TINY_FONT_HARD_PT {
+            let bbox_w = (si.bbox[2] - si.bbox[0]).abs();
+            let bbox_h = (si.bbox[3] - si.bbox[1]).abs();
+            // On both horizontal (0°/180°) and rotated (90°/270°) text runs, `min(w, h)` bounds
+            // visual character height without being inflated by multi-character line length.
+            let rendered_height_pt = if bbox_w.is_finite() && bbox_h.is_finite() {
+                bbox_w.min(bbox_h)
+            } else {
+                0.0
+            };
+            let effective_pt = si.font_pt.max(rendered_height_pt);
+            if effective_pt < TINY_FONT_HARD_PT {
                 flags |= FLAG_TINY_OR_ZERO_FONT | FLAG_LOW_VISIBILITY_QUARANTINE;
                 summary.tiny_font_spans = summary.tiny_font_spans.saturating_add(1);
                 hidden_reason.get_or_insert("tiny_font");
-            } else if si.font_pt < LOW_VIS_FONT_PT {
+            } else if effective_pt < LOW_VIS_FONT_PT {
                 flags |= FLAG_LOW_VISIBILITY_QUARANTINE;
                 summary.tiny_font_spans = summary.tiny_font_spans.saturating_add(1);
                 hidden_reason.get_or_insert("small_font_lt4pt");

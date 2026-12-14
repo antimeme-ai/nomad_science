@@ -24,8 +24,8 @@ use ns_ingest::pdf_stream::{
 };
 use ns_ingest::phantom_lint::{
     DETECTOR_CMAP_BROKEN, DETECTOR_CMAP_DIGIT_TAMPER, DETECTOR_PHANTOM_PROMPT_INJECTION,
-    PAGE_FLAG_CHAR_DOS_CAPPED, PAGE_FLAG_OCR_SANDWICH, cmyk_to_rgb, contrast_ratio_rgba,
-    gray_to_rgb,
+    PAGE_FLAG_CHAR_DOS_CAPPED, PAGE_FLAG_CMAP_ANOMALY, PAGE_FLAG_OCR_SANDWICH, cmyk_to_rgb,
+    contrast_ratio_rgba, gray_to_rgb,
 };
 
 /// Minimal deterministic PDF 1.4/1.7 builder for synthetic Tier-4/7 oracles.
@@ -1210,6 +1210,255 @@ fn oracle_adversarial_p1_glyphless_actualtext_dark_table_header_and_split_z_occl
         0,
         "split-rect 50%+50% occlusion must set FLAG_Z_ORDER_OCCLUDED, got flags={split_flags:#x}"
     );
+}
+
+#[test]
+fn oracle_dentist_class6_subset_cmap_and_type3_dvips_zero_fp() {
+    // 1a. Normal subsetted simple TrueType font (DOWLLS+Calibri) with sequential codes
+    //     mapping 0x01 -> '5', 0x02 -> '8', 0x35 -> '1' must emit ZERO cmap_digit_tamper FPs
+    //     and MUST NOT set PAGE_FLAG_CMAP_ANOMALY.
+    let subset_cmap = b"/CIDInit /ProcSet findresource begin\n\
+12 dict begin\n\
+begincmap\n\
+/CMapName /SubsetSeq def\n\
+/CMapType 2 def\n\
+1 begincodespacerange\n\
+<00> <FF>\n\
+endcodespacerange\n\
+4 beginbfchar\n\
+<01> <0035>\n\
+<02> <0038>\n\
+<35> <0031>\n\
+<36> <0032>\n\
+endbfchar\n\
+endcmap\n\
+CMapName currentdict /CMap defineresource pop\n\
+end\n\
+end\n";
+
+    let mut pdf_subset = SyntheticPdf::new();
+    pdf_subset.add_obj(1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+    pdf_subset.add_obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec());
+    pdf_subset.add_obj(
+        3,
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /Font << /F1 4 0 R /F2 6 0 R >> >> /Contents 8 0 R >>"
+            .to_vec(),
+    );
+    // Subsetted TrueType with sequential codes
+    pdf_subset.add_obj(
+        4,
+        b"<< /Type /Font /Subtype /TrueType /BaseFont /DOWLLS+Calibri /ToUnicode 5 0 R >>".to_vec(),
+    );
+    pdf_subset.add_stream_obj(5, "", subset_cmap, false);
+    // Custom /Differences encoding remapping codes (normal TeX/InDesign practice)
+    pdf_subset.add_obj(
+        6,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /CMR10 \
+          /Encoding << /Type /Encoding /Differences [48 /one /two /three] >> \
+          /ToUnicode 7 0 R >>"
+            .to_vec(),
+    );
+    pdf_subset.add_stream_obj(
+        7,
+        "",
+        b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+          1 begincodespacerange <00> <FF> endcodespacerange \
+          2 beginbfchar <30> <0031> <31> <0032> endbfchar \
+          endcmap end end",
+        false,
+    );
+    pdf_subset.add_stream_obj(
+        8,
+        "",
+        b"BT /F1 12 Tf 72 720 Td <01023536> Tj 0 -20 Td /F2 12 Tf <3031> Tj ET",
+        false,
+    );
+
+    let out_sub = ingest_pdf_bytes(&pdf_subset.build(1), &PdfIngestConfig::default()).unwrap();
+    let slab_sub = decode_base_slab(&out_sub.slab_bytes).unwrap();
+    assert!(
+        !out_sub
+            .findings
+            .iter()
+            .any(|f| f.detector_id == DETECTOR_CMAP_DIGIT_TAMPER),
+        "normal subsetted / Differences font must emit 0 cmap_digit_tamper FPs: {:?}",
+        out_sub.findings
+    );
+    assert_eq!(
+        slab_sub.pages()[0].page_flags & PAGE_FLAG_CMAP_ANOMALY,
+        0,
+        "normal subsetted font must NOT set PAGE_FLAG_CMAP_ANOMALY"
+    );
+
+    // 1b. Genuine standard WinAnsi font remapping ASCII digit '5' (0x35) -> '2' (0x0032) MUST fire!
+    let winansi_tamper_cmap = b"/CIDInit /ProcSet findresource begin\n\
+12 dict begin\n\
+begincmap\n\
+/CMapName /WinAnsiTamper def\n\
+/CMapType 2 def\n\
+1 begincodespacerange\n\
+<00> <FF>\n\
+endcodespacerange\n\
+3 beginbfchar\n\
+<35> <0032>\n\
+<70> <0070>\n\
+<3D> <003D>\n\
+endbfchar\n\
+endcmap\n\
+CMapName currentdict /CMap defineresource pop\n\
+end\n\
+end\n";
+
+    let mut pdf_wa = SyntheticPdf::new();
+    pdf_wa.add_obj(1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+    pdf_wa.add_obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec());
+    pdf_wa.add_obj(
+        3,
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >>"
+            .to_vec(),
+    );
+    pdf_wa.add_obj(
+        4,
+        b"<< /Type /Font /Subtype /TrueType /BaseFont /Arial /Encoding /WinAnsiEncoding /ToUnicode 5 0 R >>"
+            .to_vec(),
+    );
+    pdf_wa.add_stream_obj(5, "", winansi_tamper_cmap, false);
+    pdf_wa.add_stream_obj(6, "", b"BT /F1 12 Tf 72 720 Td (p=5) Tj ET", false);
+
+    let out_wa = ingest_pdf_bytes(&pdf_wa.build(1), &PdfIngestConfig::default()).unwrap();
+    assert!(
+        out_wa.findings.iter().any(|f| {
+            f.detector_id == DETECTOR_CMAP_DIGIT_TAMPER
+                && f.epistemic_class == EpistemicClass::AdvisoryReview
+                && f.verdict == VerdictKind::Inconsistent
+        }),
+        "standard WinAnsi font remapping 0x35 -> '2' must still fire DETECTOR_CMAP_DIGIT_TAMPER: {:?}",
+        out_wa.findings
+    );
+
+    // 2. dvips / Type3 font with `1.0 Tf` + scaled FontMatrix rendering ~9 pt glyphs -> 0 tiny_font FPs!
+    //    Meanwhile a genuinely tiny `0.04 Tf` Type3 span (~0.36 pt rendered) STILL triggers FLAG_TINY_OR_ZERO_FONT.
+    let mut pdf_t3 = SyntheticPdf::new();
+    pdf_t3.add_obj(1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+    pdf_t3.add_obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec());
+    pdf_t3.add_obj(
+        3,
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /Font << /T3 4 0 R >> >> /Contents 7 0 R >>"
+            .to_vec(),
+    );
+    pdf_t3.add_obj(
+        4,
+        b"<< /Type /Font /Subtype /Type3 /FontBBox [0 -17 75 58] \
+          /FontMatrix [1 0 0 -1 0 0] /FirstChar 65 /LastChar 67 \
+          /Encoding << /Type /Encoding /Differences [65 /A /B /C] >> \
+          /CharProcs << /A 5 0 R /B 5 0 R /C 5 0 R >> \
+          /Widths [45 45 45] /ToUnicode 6 0 R >>"
+            .to_vec(),
+    );
+    pdf_t3.add_stream_obj(5, "", b"45 0 d0 0 0 40 50 re f", false);
+    pdf_t3.add_stream_obj(
+        6,
+        "",
+        b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+          1 begincodespacerange <00> <FF> endcodespacerange \
+          3 beginbfchar <41> <0041> <42> <0042> <43> <0043> endbfchar \
+          endcmap end end",
+        false,
+    );
+    // 600-dpi dvips CTM (0.12 = 72/600): FontBBox height 75 * 0.12 * 1.0 Tf = 9.0 pt rendered!
+    // Second run uses 0.04 Tf => 75 * 0.12 * 0.04 = 0.36 pt rendered (genuinely tiny).
+    pdf_t3.add_stream_obj(
+        7,
+        "",
+        b"q 0.12 0 0 0.12 0 0 cm \
+          BT /T3 1.0 Tf 600 6000 Td (ABCABC) Tj ET \
+          BT /T3 0.04 Tf 600 5000 Td (AAA) Tj ET Q",
+        false,
+    );
+
+    let out_t3 = ingest_pdf_bytes(&pdf_t3.build(1), &PdfIngestConfig::default()).unwrap();
+    let slab_t3 = decode_base_slab(&out_t3.slab_bytes).unwrap();
+    let normal_t3 = slab_t3
+        .spans()
+        .iter()
+        .find(|sp| span_text(&slab_t3, sp).contains("ABCABC"))
+        .expect("normal 9pt Type3 span missing");
+    assert_eq!(
+        normal_t3.prov_flags & (FLAG_TINY_OR_ZERO_FONT | FLAG_LOW_VISIBILITY_QUARANTINE),
+        0,
+        "dvips Type3 1.0 Tf with 9pt rendered height must NOT trigger tiny_font (font_pt={}, flags={:#x})",
+        normal_t3.font_pt,
+        normal_t3.prov_flags
+    );
+    let safe_t3 = safe_body_text(&slab_t3);
+    assert!(safe_t3.contains("ABCABC"));
+    assert!(
+        !safe_t3.contains("AAA"),
+        "genuinely tiny 0.36pt Type3 text must still be quarantined: {safe_t3:?}"
+    );
+    let tiny_t3 = slab_t3
+        .spans()
+        .iter()
+        .find(|sp| span_text(&slab_t3, sp).contains("AAA"))
+        .expect("tiny Type3 span missing");
+    assert_ne!(
+        tiny_t3.prov_flags & FLAG_TINY_OR_ZERO_FONT,
+        0,
+        "genuinely tiny 0.36pt Type3 text must trigger FLAG_TINY_OR_ZERO_FONT (font_pt={}, flags={:#x})",
+        tiny_t3.font_pt,
+        tiny_t3.prov_flags
+    );
+
+    // 3. Real-PDF empirical verification (skipped cleanly on CI clones without papers/pdfs)
+    let pdf_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../papers/pdfs");
+    if pdf_dir.is_dir() {
+        let ziggurat_path = pdf_dir.join("06_marsaglia_tsang_2000_ziggurat.pdf");
+        if ziggurat_path.is_file() {
+            let bytes = std::fs::read(&ziggurat_path).unwrap();
+            let out = ingest_pdf_bytes(&bytes, &PdfIngestConfig::default()).unwrap();
+            let slab = decode_base_slab(&out.slab_bytes).unwrap();
+            let hard_tiny_spans = slab
+                .spans()
+                .iter()
+                .filter(|s| (s.prov_flags & FLAG_TINY_OR_ZERO_FONT) != 0)
+                .count();
+            eprintln!(
+                "Empirical Marsaglia&Tsang2000: hard_tiny_spans={hard_tiny_spans}, tiny_lt4_spans={}, findings={}",
+                out.phantom_summary.tiny_font_spans,
+                out.findings.len()
+            );
+            assert_eq!(
+                hard_tiny_spans, 0,
+                "Marsaglia & Tsang 2000 dvips/Type3 body text must emit 0 FLAG_TINY_OR_ZERO_FONT FPs"
+            );
+            assert_eq!(
+                out.findings.len(),
+                0,
+                "Marsaglia & Tsang 2000 must emit 0 PhantomLint findings: {:?}",
+                out.findings
+            );
+        }
+        for name in ["06_oneill_2014_pcg_random.pdf", "05_mineru25_2025.pdf"] {
+            let p = pdf_dir.join(name);
+            if p.is_file() {
+                let bytes = std::fs::read(&p).unwrap();
+                let out = ingest_pdf_bytes(&bytes, &PdfIngestConfig::default()).unwrap();
+                let tamper_cnt = out
+                    .findings
+                    .iter()
+                    .filter(|f| f.detector_id == DETECTOR_CMAP_DIGIT_TAMPER)
+                    .count();
+                eprintln!("Empirical {name}: cmap_digit_tamper={tamper_cnt}");
+                assert_eq!(
+                    tamper_cnt, 0,
+                    "{name} subsetted simple fonts must emit 0 cmap_digit_tamper FPs"
+                );
+            }
+        }
+    }
 }
 
 #[test]

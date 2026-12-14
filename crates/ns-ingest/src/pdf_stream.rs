@@ -17,9 +17,9 @@ use hayro_interpret::hayro_syntax::content::TypedIter;
 use hayro_interpret::hayro_syntax::content::ops::TypedInstruction;
 use hayro_interpret::hayro_syntax::object::dict::keys::{
     ANNOTS, AP, AS, BASE_FONT, BASE_STATE, CHAR_PROCS, CONTENTS, D, DECODE_PARMS,
-    DESCENDANT_FONTS, DP, EARLY_CHANGE, F, FILTER, FONT_FILE, FONT_FILE2, FONT_FILE3, G, HEIGHT,
-    MATRIX, METADATA, N, OC, OCGS, OCMD, OCPROPERTIES, OFF, ON, P, RESOURCES, SMASK, SUBTYPE,
-    TO_UNICODE, TYPE, W, WIDTH,
+    DESCENDANT_FONTS, DIFFERENCES, DP, EARLY_CHANGE, ENCODING, F, FILTER, FONT_BBOX, FONT_FILE,
+    FONT_FILE2, FONT_FILE3, FONT_MATRIX, G, HEIGHT, MATRIX, METADATA, N, OC, OCGS, OCMD,
+    OCPROPERTIES, OFF, ON, P, RESOURCES, SMASK, SUBTYPE, TO_UNICODE, TYPE, W, WIDTH,
 };
 use hayro_interpret::hayro_syntax::object::{
     Array, Dict, Name, Object, ObjectIdentifier, Stream, String as PdfString, dict_or_stream,
@@ -1604,12 +1604,62 @@ fn parse_tounicode_cmap(data: &[u8]) -> ParsedToUnicode {
     parsed
 }
 
+fn is_standard_ascii_encoding(fdict: &Dict<'_>) -> bool {
+    match fdict.get::<Object<'_>>(ENCODING) {
+        None => true,
+        Some(Object::Name(name)) => matches!(
+            name.as_ref(),
+            b"WinAnsiEncoding" | b"MacRomanEncoding" | b"StandardEncoding" | b"PDFDocEncoding"
+        ),
+        Some(Object::Dict(enc_dict)) => {
+            if enc_dict.contains_key(DIFFERENCES) {
+                return false;
+            }
+            enc_dict
+                .get::<Name<'_>>(b"BaseEncoding".as_slice())
+                .is_none_or(|name| {
+                    matches!(
+                        name.as_ref(),
+                        b"WinAnsiEncoding"
+                            | b"MacRomanEncoding"
+                            | b"StandardEncoding"
+                            | b"PDFDocEncoding"
+                    )
+                })
+        }
+        Some(_) => false,
+    }
+}
+
 fn check_cmap_digit_tamper(
     page_idx: u32,
     font_name: &str,
-    is_simple_font: bool,
+    is_simple_non_type3: bool,
+    has_standard_encoding: bool,
+    is_subset: bool,
     cmap: &ParsedToUnicode,
 ) -> Option<CmapTamperEvidence> {
+    // Only flag simple non-subsetted fonts using standard ASCII/WinAnsi/MacRoman/Standard encoding.
+    // Subsetted simple TrueType/Type1 fonts and fonts with custom /Differences routinely assign
+    // sequential codes (0x01, 0x02, ... or GIDs) mapped via ToUnicode to ASCII digits.
+    if !is_simple_non_type3 || !has_standard_encoding || is_subset {
+        return None;
+    }
+
+    // Reject sequential-code fonts that map control-byte codes (0x01..=0x1F) to printable ASCII
+    // letters or digits (classic signature of subsetted sequential-code glyph assignment).
+    for code in 0x01u32..=0x1Fu32 {
+        if let Some(s) = cmap.map.get(&code) {
+            let mut chars = s.chars();
+            if let Some(ch) = chars.next()
+                && chars.next().is_none()
+                && ch.is_ascii_alphanumeric()
+            {
+                return None;
+            }
+        }
+    }
+
     let mut ascii_letters_identity = 0u32;
     let mut ascii_letters_mapped = 0u32;
     for code in 0x41u32..=0x7Au32 {
@@ -1624,9 +1674,7 @@ fn check_cmap_digit_tamper(
             }
         }
     }
-    let check_ascii_digits = is_simple_font
-        || (ascii_letters_mapped > 0 && ascii_letters_identity * 2 >= ascii_letters_mapped);
-    if !check_ascii_digits {
+    if ascii_letters_mapped > 0 && ascii_letters_identity * 2 < ascii_letters_mapped {
         return None;
     }
 
@@ -1920,6 +1968,9 @@ struct PageSyntaxAudit {
     nested_form_invocations: usize,
     syntax_budget_exceeded: bool,
     dag_bomb_detected: bool,
+    /// Minimum non-default Type3 `(FontBBox_height * |FontMatrix.d|)` scale factor on this page
+    /// (equals `1.0` for standard `0.001` Type3 matrices; e.g. `~68.0` for dvips `[1 0 0 -1 0 0]`).
+    type3_bbox_y_scale: f64,
 }
 
 impl PageSyntaxAudit {
@@ -2038,8 +2089,40 @@ struct SyntaxAuditCache {
     seen_fonts: HashSet<ObjectIdentifier>,
     parsed_cmaps: HashMap<ObjectIdentifier, Arc<ParsedToUnicode>>,
     font_code_lens: HashMap<ObjectIdentifier, u8>,
+    type3_y_scales: HashMap<ObjectIdentifier, f64>,
     tampered_font_oids: HashSet<ObjectIdentifier>,
     form_memos: HashMap<ObjectIdentifier, FormAuditMemo>,
+}
+
+fn compute_type3_y_scale(fdict: &Dict<'_>) -> f64 {
+    let mat = fdict
+        .get::<Array<'_>>(FONT_MATRIX)
+        .map(|a| a.iter::<f64>().collect::<Vec<_>>());
+    let d_abs = mat
+        .as_ref()
+        .and_then(|v| v.get(3).copied())
+        .map(f64::abs)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.001);
+    let bbox_h = fdict
+        .get::<Array<'_>>(FONT_BBOX)
+        .map(|a| a.iter::<f64>().collect::<Vec<_>>())
+        .and_then(|v| {
+            if v.len() == 4 {
+                let h = (v[3] - v[1]).abs();
+                (h.is_finite() && h > 0.0).then_some(h)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(1000.0);
+    // Relative to the standard 1000 * 0.001 = 1.0 em height
+    let scale = bbox_h * d_abs;
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
 }
 
 struct FontMapEntry {
@@ -2069,6 +2152,13 @@ fn inspect_resources_fonts(
         {
             let cmap = cache.parsed_cmaps.get(&oid).cloned();
             let code_len = cache.font_code_lens.get(&oid).copied().unwrap_or(1);
+            if let Some(&t3_scale) = cache.type3_y_scales.get(&oid) {
+                audit.type3_bbox_y_scale = if audit.type3_bbox_y_scale == 0.0 {
+                    t3_scale
+                } else {
+                    audit.type3_bbox_y_scale.min(t3_scale)
+                };
+            }
             font_entries.insert(key_bytes.clone(), FontMapEntry { cmap, code_len });
             if cache.tampered_font_oids.contains(&oid) {
                 audit.digit_tampered_font_keys.insert(key_bytes);
@@ -2080,16 +2170,27 @@ fn inspect_resources_fonts(
             .get::<Name<'_>>(SUBTYPE)
             .map(|n| n.as_ref().to_vec())
             .unwrap_or_default();
-        let is_simple = matches!(
+        let is_simple_non_type3 = matches!(
             subtype.as_slice(),
-            b"Type1" | b"TrueType" | b"MMType1" | b"Type3"
+            b"Type1" | b"TrueType" | b"MMType1"
         );
         let default_code_len = if subtype.as_slice() == b"Type0" { 2u8 } else { 1u8 };
         match subtype.as_slice() {
             b"Type1" | b"MMType1" => audit.font_embed_mask |= FONT_EMBED_TYPE1,
             b"TrueType" => audit.font_embed_mask |= FONT_EMBED_TRUETYPE,
             b"Type0" => audit.font_embed_mask |= FONT_EMBED_TYPE0_CID,
-            b"Type3" => audit.font_embed_mask |= FONT_EMBED_TYPE3,
+            b"Type3" => {
+                audit.font_embed_mask |= FONT_EMBED_TYPE3;
+                let t3_scale = compute_type3_y_scale(&fdict);
+                if let Some(oid) = font_oid {
+                    cache.type3_y_scales.insert(oid, t3_scale);
+                }
+                audit.type3_bbox_y_scale = if audit.type3_bbox_y_scale == 0.0 {
+                    t3_scale
+                } else {
+                    audit.type3_bbox_y_scale.min(t3_scale)
+                };
+            }
             _ => {}
         }
 
@@ -2098,9 +2199,11 @@ fn inspect_resources_fonts(
             .map(|n| String::from_utf8_lossy(n.as_ref()).into_owned())
             .unwrap_or_else(|| String::from_utf8_lossy(&key_bytes).into_owned());
 
-        if is_subset_font_name(&base_font) {
+        let is_subset = is_subset_font_name(&base_font);
+        if is_subset {
             audit.font_embed_mask |= FONT_EMBED_SUBSET;
         }
+        let has_standard_encoding = is_standard_ascii_encoding(&fdict);
 
         let desc_opt = fdict
             .get::<Dict<'_>>(b"FontDescriptor".as_slice())
@@ -2130,7 +2233,14 @@ fn inspect_resources_fonts(
         {
             let parsed = Arc::new(parse_tounicode_cmap(&decoded));
             resolved_code_len = parsed.code_len.max(default_code_len);
-            if let Some(ev) = check_cmap_digit_tamper(page_idx, &base_font, is_simple, &parsed) {
+            if let Some(ev) = check_cmap_digit_tamper(
+                page_idx,
+                &base_font,
+                is_simple_non_type3,
+                has_standard_encoding,
+                is_subset,
+                &parsed,
+            ) {
                 audit.digit_tamper_evidence.push(ev);
                 audit.digit_tampered_font_keys.insert(key_bytes.clone());
                 if let Some(oid) = font_oid {
@@ -3199,20 +3309,59 @@ impl<'a> Device<'a> for PageExtractDevice<'_> {
         let clip_zero_area = active_clip.width() <= 0.1 || active_clip.height() <= 0.1;
         let page_has_digit_tamper = !self.syntax_audit.digit_tamper_evidence.is_empty();
 
+        let run_max_type3_advance: f64 = glyphs
+            .iter()
+            .filter_map(|pg| match &**pg {
+                Glyph::Type3(t3) => Some(f64::from(t3.advance_width().unwrap_or(500.0)).abs()),
+                Glyph::Outline(_) => None,
+            })
+            .fold(0.0_f64, f64::max);
+
         for pg in glyphs {
             if self.char_dos_capped {
                 return;
             }
-            let advance = match &**pg {
-                Glyph::Outline(og) => f64::from(og.advance_width().unwrap_or(500.0)),
-                Glyph::Type3(t3) => f64::from(t3.advance_width().unwrap_or(500.0)),
+            let (advance, is_type3) = match &**pg {
+                Glyph::Outline(og) => (f64::from(og.advance_width().unwrap_or(500.0)), false),
+                Glyph::Type3(t3) => (f64::from(t3.advance_width().unwrap_or(500.0)), true),
             };
             let full = props.transform * pg.transform();
             let origin = full * Point::ZERO;
             let end_pt = full * Point::new(advance, 0.0);
             let x_basis = full * Point::new(1000.0, 0.0) - origin;
             let y_basis = full * Point::new(0.0, -1000.0) - origin;
-            let raw_font_pt = sanitize_f32(y_basis.hypot() as f32);
+
+            // Type3 / dvips fonts often set `Tf = 1.0` with a non-0.001 `FontMatrix` (e.g. [1 0 0 -1 0 0]).
+            // Scale the Type3 glyph em-box by the font's FontMatrix*FontBBox height or run advance so
+            // both rendered bbox height and effective font size match visual page points.
+            let type3_em_scale = if is_type3 {
+                let from_advance = if run_max_type3_advance > 1200.0 {
+                    run_max_type3_advance / 550.0
+                } else {
+                    1.0
+                };
+                let from_font_dict = if self.syntax_audit.type3_bbox_y_scale > 1.0 {
+                    self.syntax_audit.type3_bbox_y_scale
+                } else {
+                    1.0
+                };
+                from_advance.max(from_font_dict).max(1.0)
+            } else {
+                1.0
+            };
+
+            let c0 = full * Point::new(0.0, -200.0 * type3_em_scale);
+            let c1 = full * Point::new(advance.max(100.0 * type3_em_scale), -200.0 * type3_em_scale);
+            let c2 = full * Point::new(0.0, 800.0 * type3_em_scale);
+            let c3 = full * Point::new(advance.max(100.0 * type3_em_scale), 800.0 * type3_em_scale);
+            let min_x = c0.x.min(c1.x).min(c2.x).min(c3.x);
+            let max_x = c0.x.max(c1.x).max(c2.x).max(c3.x);
+            let min_y = c0.y.min(c1.y).min(c2.y).min(c3.y);
+            let max_y = c0.y.max(c1.y).max(c2.y).max(c3.y);
+            let glyph_bbox = normalize_bbox(min_x, min_y, max_x, max_y);
+
+            let y_basis_scaled = (full * Point::new(0.0, -1000.0 * type3_em_scale) - origin).hypot();
+            let raw_font_pt = sanitize_f32(y_basis.hypot().max(y_basis_scaled) as f32);
             let spacing_fs = f64::from(raw_font_pt).max(1.0);
             let dir_len = x_basis.hypot();
             let dir = if dir_len > 1e-6 {
@@ -3220,16 +3369,6 @@ impl<'a> Device<'a> for PageExtractDevice<'_> {
             } else {
                 Vec2::new(1.0, 0.0)
             };
-
-            let c0 = full * Point::new(0.0, -200.0);
-            let c1 = full * Point::new(advance.max(100.0), -200.0);
-            let c2 = full * Point::new(0.0, 800.0);
-            let c3 = full * Point::new(advance.max(100.0), 800.0);
-            let min_x = c0.x.min(c1.x).min(c2.x).min(c3.x);
-            let max_x = c0.x.max(c1.x).max(c2.x).max(c3.x);
-            let min_y = c0.y.min(c1.y).min(c2.y).min(c3.y);
-            let max_y = c0.y.max(c1.y).max(c2.y).max(c3.y);
-            let glyph_bbox = normalize_bbox(min_x, min_y, max_x, max_y);
 
             let is_clipped_out = clip_zero_area
                 || (self.clip_stack.len() > 1 && !bbox_intersects_rect(glyph_bbox, active_clip));
