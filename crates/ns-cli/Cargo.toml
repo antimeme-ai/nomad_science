@@ -14,6 +14,7 @@ clap.workspace = true
 ns-audit.workspace = true
 ns-core.workspace = true
 ns-ingest.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

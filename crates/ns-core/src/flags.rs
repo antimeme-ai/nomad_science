@@ -146,3 +146,61 @@ pub const NHST_CTX_VARIANCE_EQUALITY_F: u32 = 1 << 12;
 pub const NHST_CTX_PATHWAY_ACTIVATION_Z: u32 = 1 << 13;
 /// Reported `p` is a post-hoc pairwise comparison adjacent to an omnibus ANOVA `F`.
 pub const NHST_CTX_POSTHOC_PAIRWISE: u32 = 1 << 14;
+
+// ---------------------------------------------------------------------------
+// Canonical `TableCellRec` & `TableBindingRec` schema (shared across ns-ingest & ns-audit)
+// ---------------------------------------------------------------------------
+
+/// Canonical `TableCellRec::role_enum` discriminants.
+pub const CELL_ROLE_DATA: u8 = 0;
+pub const CELL_ROLE_COL_HEADER: u8 = 1;
+pub const CELL_ROLE_ROW_STUB: u8 = 2;
+pub const CELL_ROLE_SUPER_HEADER: u8 = 3;
+pub const CELL_ROLE_TOTAL_ROW: u8 = 4;
+pub const CELL_ROLE_SEM_LOADING: u8 = 5;
+pub const CELL_ROLE_SEM_CR: u8 = 6;
+pub const CELL_ROLE_SEM_AVE: u8 = 7;
+
+/// Canonical `TableBindingRec::disp_kind` discriminants.
+pub const DISP_KIND_UNKNOWN: u8 = 0;
+pub const DISP_KIND_SD: u8 = 1;
+pub const DISP_KIND_SE: u8 = 2;
+pub const DISP_KIND_IQR: u8 = 3;
+pub const DISP_KIND_CI: u8 = 4;
+pub const DISP_KIND_RANGE: u8 = 5;
+pub const DISP_KIND_VARIANCE: u8 = 6;
+
+/// Canonical `TableBindingRec::granularity` discriminants.
+pub const GRANULARITY_UNKNOWN: u8 = 0;
+pub const GRANULARITY_INTEGER: u8 = 1;
+pub const GRANULARITY_BINARY: u8 = 2;
+pub const GRANULARITY_CONTINUOUS: u8 = 3;
+pub const GRANULARITY_LIKERT_MEAN: u8 = 4;
+
+/// Canonical `TableBindingRec::estimator_flags` bitmasks.
+pub const EST_FLAG_WEIGHTED: u16 = 1 << 0;
+pub const EST_FLAG_PRORATED: u16 = 1 << 1;
+pub const EST_FLAG_ADJUSTED_LSMEAN: u16 = 1 << 2;
+pub const EST_FLAG_IRT_FACTOR: u16 = 1 << 3;
+pub const EST_FLAG_IMPUTED: u16 = 1 << 4;
+pub const EST_FLAG_CRONBACH_MENTIONED: u16 = 1 << 5;
+pub const EST_FLAG_SEM_MEASUREMENT: u16 = 1 << 6;
+pub const EST_FLAG_PROPORTION_N_PCT: u16 = 1 << 7;
+pub const EST_FLAG_LOW_SLOT_CONFIDENCE: u16 = 1 << 8;
+pub const EST_FLAG_SUPERSCRIPT_ATTACHED: u16 = 1 << 9;
+pub const EST_FLAG_NON_LATTICE_ANY: u16 = EST_FLAG_WEIGHTED
+    | EST_FLAG_PRORATED
+    | EST_FLAG_ADJUSTED_LSMEAN
+    | EST_FLAG_IRT_FACTOR
+    | EST_FLAG_IMPUTED;
+
+/// Confidence Q16 calibration constants (`0..=65535`).
+pub const CONF_Q16_MAX: u16 = u16::MAX;
+pub const CONF_Q16_HIGH: u16 = 58_982;
+pub const CONF_Q16_MEDIUM: u16 = 45_875;
+pub const CONF_Q16_LOW_THRESHOLD: u16 = 32_768;
+pub const CONF_Q16_AMBIGUOUS: u16 = 19_660;
+
+/// Absent optional block / scale bound sentinels.
+pub const ABSENT_BLOCK_ID: u32 = u32::MAX;
+pub const ABSENT_SCALE_BOUND: i32 = i32::MIN;

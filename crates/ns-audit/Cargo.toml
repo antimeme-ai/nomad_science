@@ -21,6 +21,7 @@ spec_math.workspace = true
 statrs.workspace = true
 thiserror.workspace = true
 unicode-normalization.workspace = true
+ureq.workspace = true
 xxhash-rust.workspace = true
 zip.workspace = true
 

@@ -656,6 +656,10 @@ pub(crate) fn detect_nlp_methodology_paper(blocks: &[JoinedBlock]) -> bool {
         "red teaming",
         "refusal behavior",
         "hallucination benchmark",
+        "ai-generated",
+        "chatbot",
+        "problematic paper",
+        "tortured phrase",
     ];
     const METHOD_CUES: &[&str] = &[
         "benchmark",
@@ -667,6 +671,11 @@ pub(crate) fn detect_nlp_methodology_paper(blocks: &[JoinedBlock]) -> bool {
         "alignment",
         "fine-tuning",
         "jailbreak",
+        "prevalence",
+        "fingerprint",
+        "detection",
+        "screener",
+        "audit",
     ];
 
     let mut title_abs_cues: HashSet<usize> = HashSet::new();
@@ -810,6 +819,9 @@ pub(crate) fn scan_llm_leaks(
 
             let (joined_s, joined_e) =
                 norm.map_norm_range_to_orig(&blk.raw_text, norm_start, norm_end);
+            if is_match_inside_inline_quotes(&blk.raw_text, joined_s, joined_e) {
+                continue;
+            }
             let (span_id, page_idx, bbox, byte_start, byte_end) =
                 blk.map_joined_range_to_span(joined_s, joined_e);
             let tpl_u16 = tpl_id as u16;
@@ -1148,6 +1160,13 @@ impl IclacRegistry {
                     continue;
                 }
 
+                if is_match_inside_inline_quotes(
+                    &blk.raw_text,
+                    raw_toks[first_tok].start,
+                    raw_toks[last_tok].end,
+                ) {
+                    continue;
+                }
                 if !seen_cvcl.insert(entry.cvcl_id) {
                     continue;
                 }
@@ -1167,6 +1186,106 @@ impl IclacRegistry {
 
         IclacReport { hits }
     }
+}
+
+/// Checks whether an exact match range `[match_start, match_end)` inside `raw_text` is directly
+/// enclosed within balanced inline quotation marks (`"..."`, `“...”`, `‘...’`, `'...'`, `«...»`)
+/// on the same paragraph (bounded to 240 bytes on either side so unclosed quotes never swallow prose).
+fn is_match_inside_inline_quotes(raw_text: &str, match_start: usize, match_end: usize) -> bool {
+    if match_start > match_end
+        || match_end > raw_text.len()
+        || !raw_text.is_char_boundary(match_start)
+        || !raw_text.is_char_boundary(match_end)
+    {
+        return false;
+    }
+    const MAX_HALF_WINDOW: usize = 240;
+
+    let mut left_bound = match_start.saturating_sub(MAX_HALF_WINDOW);
+    while left_bound < match_start && !raw_text.is_char_boundary(left_bound) {
+        left_bound += 1;
+    }
+    let mut right_bound = (match_end + MAX_HALF_WINDOW).min(raw_text.len());
+    while right_bound > match_end && !raw_text.is_char_boundary(right_bound) {
+        right_bound -= 1;
+    }
+
+    let before = &raw_text[left_bound..match_start];
+    let after = &raw_text[match_end..right_bound];
+    // Never cross a paragraph break.
+    let before = before.rsplit("\n\n").next().unwrap_or(before);
+    let after = after.split("\n\n").next().unwrap_or(after);
+
+    const PAIRS: &[(char, char)] = &[
+        ('“', '”'),
+        ('‘', '’'),
+        ('«', '»'),
+        ('"', '"'),
+        ('\'', '\''),
+    ];
+
+    for &(open_q, close_q) in PAIRS {
+        if open_q != close_q {
+            // Asymmetric curly/guillemet quotes: require an unmatched opener before the match
+            // AND a matching closer after the match (before any new opener).
+            let mut open_pos = None;
+            let mut depth = 0i32;
+            for (idx, ch) in before.char_indices() {
+                if ch == open_q {
+                    depth += 1;
+                    open_pos = Some(idx);
+                } else if ch == close_q && depth > 0 {
+                    depth -= 1;
+                }
+            }
+            if depth > 0 && open_pos.is_some() {
+                for ch in after.chars() {
+                    if ch == close_q {
+                        return true;
+                    }
+                    if ch == open_q {
+                        break;
+                    }
+                }
+            }
+        } else {
+            // Symmetric ASCII quotes: count non-apostrophe / non-prime quote delimiters before match.
+            let before_chars: Vec<char> = before.chars().collect();
+            let mut parity = 0usize;
+            for (i, &ch) in before_chars.iter().enumerate() {
+                if ch != open_q {
+                    continue;
+                }
+                let prev = i.checked_sub(1).and_then(|k| before_chars.get(k)).copied();
+                let next = before_chars.get(i + 1).copied();
+                if open_q == '\''
+                    && prev.is_some_and(char::is_alphanumeric)
+                    && next.is_some_and(char::is_alphanumeric)
+                {
+                    continue;
+                }
+                parity ^= 1;
+            }
+            if parity == 1 {
+                let after_chars: Vec<char> = after.chars().collect();
+                for (i, &ch) in after_chars.iter().enumerate() {
+                    if ch != close_q {
+                        continue;
+                    }
+                    let prev = i.checked_sub(1).and_then(|k| after_chars.get(k)).copied();
+                    let next = after_chars.get(i + 1).copied();
+                    if close_q == '\''
+                        && prev.is_some_and(char::is_alphanumeric)
+                        && next.is_some_and(char::is_alphanumeric)
+                    {
+                        continue;
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn is_mostly_all_caps(window: &[RawCaseToken]) -> bool {

@@ -59,10 +59,13 @@ pub const MAX_TOTAL_TEXT_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_IMAGE_DIM: u32 = 32_768;
 /// Maximum pre-decode image XObject pixel area (`width * height`).
 pub const MAX_IMAGE_PIXELS: u64 = 250_000_000;
-/// Maximum Form XObject `Do` invocations per page before DAG-bomb throttling.
-pub const MAX_FORM_INVOCATIONS_PER_PAGE: usize = 4_096;
+/// Maximum Form XObject `Do` invocations per page before DAG-bomb throttling
+/// (supports dense vector scatter plots while defeating Form XObject DAG bombs).
+pub const MAX_FORM_INVOCATIONS_PER_PAGE: usize = 32_768;
+/// Maximum nested (`depth >= 1`) Form XObject invocations per page before DAG-bomb abort.
+pub const MAX_NESTED_FORM_INVOCATIONS_PER_PAGE: usize = 4_096;
 /// Maximum content-stream syntax operators walked per page.
-pub const MAX_SYNTAX_OPS_PER_PAGE: usize = 500_000;
+pub const MAX_SYNTAX_OPS_PER_PAGE: usize = 2_000_000;
 
 const MAX_VECTOR_PRIMS_PER_PAGE: usize = 65_536;
 const MAX_FORM_RECURSION_DEPTH: u8 = 16;
@@ -1135,8 +1138,13 @@ fn prescan_compressed_bombs(bytes: &[u8], limit: u64) -> Result<u64, PdfIngestEr
         };
         let data_end = data_start + end_rel;
 
+        let is_image_xobject = find_subslice(dict_slice, b"/Subtype").is_some()
+            && find_subslice(dict_slice, b"/Image").is_some()
+            && find_subslice(dict_slice, b"/Form").is_none()
+            && find_subslice(dict_slice, b"/XRef").is_none()
+            && find_subslice(dict_slice, b"/ObjStm").is_none();
         let filters = parse_raw_dict_filters(dict_slice);
-        if filters.iter().any(|f| f.is_expanding()) {
+        if !is_image_xobject && filters.iter().any(|f| f.is_expanding()) {
             let stream_bytes = &bytes[data_start..data_end];
             let remaining = limit.saturating_sub(cumulative);
             let strict = !is_possibly_encrypted
@@ -1192,6 +1200,13 @@ fn check_stream_budget(
 ) -> Result<(), PdfIngestError> {
     let oid = stream.obj_id();
     if oid != ObjectIdentifier::new(0, 0) && !seen.insert(oid) {
+        return Ok(());
+    }
+    let is_image_xobject = stream
+        .dict()
+        .get::<Name<'_>>(SUBTYPE)
+        .is_some_and(|n| n.as_ref() == b"Image");
+    if is_image_xobject {
         return Ok(());
     }
     let (filters, early_change) = extract_stream_filters(stream.dict());
@@ -2405,9 +2420,12 @@ fn walk_syntax_ops(
                             audit.nested_form_invocations =
                                 audit.nested_form_invocations.saturating_add(1);
                         }
-                        if audit.form_invocations > MAX_FORM_INVOCATIONS_PER_PAGE {
+                        if audit.form_invocations > MAX_FORM_INVOCATIONS_PER_PAGE
+                            || audit.nested_form_invocations > MAX_NESTED_FORM_INVOCATIONS_PER_PAGE
+                        {
                             audit.syntax_budget_exceeded = true;
-                            if audit.nested_form_invocations > MAX_FORM_INVOCATIONS_PER_PAGE / 2 {
+                            if audit.nested_form_invocations > MAX_NESTED_FORM_INVOCATIONS_PER_PAGE
+                            {
                                 audit.dag_bomb_detected = true;
                             }
                             break;
