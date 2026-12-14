@@ -1271,6 +1271,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "bytemuck",
+ "crc32c",
  "daachorse",
  "faer",
  "libm",
@@ -1288,6 +1289,7 @@ dependencies = [
  "ureq",
  "xxhash-rust",
  "zip",
+ "zstd",
 ]
 
 [[package]]
@@ -1295,6 +1297,7 @@ name = "ns-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "flate2",
  "ns-audit",
  "ns-core",
  "ns-ingest",
@@ -1302,6 +1305,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "zstd",
 ]
 
 [[package]]
